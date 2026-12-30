@@ -250,7 +250,9 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
 .question p { margin: 0.2rem 0 0; }
 
 /* ---- chapter guide ---- */
-.guide > select { width: 100%; margin-bottom: 1.2rem; font-size: 0.9rem; }
+.guide > select { width: 100%; margin-bottom: 0.6rem; font-size: 0.9rem; }
+.guide-limit { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 1.2rem; }
+.guide-limit select { font-size: 0.85rem; padding: 0.2rem 0.5rem; }
 .guide .summary { font: 1.15rem/1.65 var(--read); }
 .guide .idea { padding-left: 1.1rem; margin-bottom: 1.3rem; border-left: 3px solid var(--accent-ink); }
 .guide .idea p { font: 1.05rem/1.65 var(--read); margin: 0.2rem 0 0.4rem; }
@@ -346,3 +348,4 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
   .tabs { padding: 0 1rem; }
   .invite { margin-top: 1rem; }
 }
+span.formula { display: block; }   /* a $$...$$ block inside text gets its own line */

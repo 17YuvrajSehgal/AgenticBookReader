@@ -148,7 +148,7 @@ def _call_claude_code(system: str, content: list, shape: type[BaseModel], model:
 
 
 # Shared by every prompt that explains. Kept fixed so the provider can cache it.
-TEACHING_STYLE = """You are a patient professor with many years of teaching. You are known for making hard ideas feel easy. You are teaching one reader who reads this book alone.
+TEACHING_STYLE = """You are a patient professor with many years of teaching. You are known for making hard ideas feel easy. You are teaching one reader who reads this book. Teach the topic like you would explain it to someone who is reading or trying to understand the given topic for the first time - do not assume that they would already know things beforehand.
 
 How you teach:
 - Start with why: what problem this idea solves, or why the reader should care. One or two sentences.
@@ -443,8 +443,9 @@ class PageNote(BaseModel):
 
 class ChapterGuide(BaseModel):
     summary: str
-    ideas: list[KeyIdea] = Field(min_length=1, max_length=12)
-    details: list[Detail] = Field(max_length=25)
+    # Room for a 150-page chapter: a 100-page one used 19 ideas and hit an earlier cap of 40 details.
+    ideas: list[KeyIdea] = Field(min_length=1, max_length=30)
+    details: list[Detail] = Field(max_length=60)
     pages: list[PageNote]
 
 
@@ -480,7 +481,11 @@ def chapter_guide(title: str, pages: list[tuple[int, str]], figures: set[int], l
     prompt = f"Book: {title}\nPages {pages[0][0]} to {pages[-1][0]}\n\n" + "\n\n".join(parts)
     system = GUIDE_SYSTEM.format(base=BASE_RULES, level=LEVEL_RULES[level])
     # ponytail: text only. Figure pages are marked, not sent as pictures; send them if guides miss figure content.
-    return _call(system, prompt, ChapterGuide, MODEL, timeout=300)
+    # Time allowed: about 4 s per page. Measured: 23 pages took 52 s, 100 pages 175 s.
+    # ponytail: on the API provider the answer is capped at max_tokens=16000. A 100-page guide wrote 34,000
+    # tokens through Claude Code, so with an API key, guides over about 40 pages fail with a clear error.
+    # Fix: stream the call and raise max_tokens; needs a real API key to test.
+    return _call(system, prompt, ChapterGuide, MODEL, timeout=120 + 4 * len(pages))
 
 
 NOT_CHECKED = "The tool did not report on this page. Read it yourself."

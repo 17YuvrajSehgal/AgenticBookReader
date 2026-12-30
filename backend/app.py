@@ -577,7 +577,9 @@ def page_check(book_id: int, page_no: int, user: dict = Depends(current_user)):
     return cached()
 
 
-MAX_GUIDE_PAGES = 60  # about 60,000 input tokens for a dense book. Same number as GUIDE_MAX_PAGES in App.jsx.
+# The most pages one guide may read: about 150,000 input tokens for a dense book. The reader picks a lower
+# limit in the Chapter tab (default 100). Same number as GUIDE_PAGE_LIMIT in App.jsx.
+MAX_GUIDE_PAGES = 150
 
 
 @app.get("/api/books/{book_id}/guide")

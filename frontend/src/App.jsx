@@ -521,7 +521,7 @@ function SelectionNote({ note, onClose }) {
       <blockquote>{note.text.length > 160 ? note.text.slice(0, 160) + '…' : note.text}</blockquote>
       {note.error
         ? <p className="error">{note.error}</p>
-        : <p className="pre">{note.result ?? 'Working on it…'}</p>}
+        : <p className="pre">{note.result ? <MathText text={note.result} /> : 'Working on it…'}</p>}
     </div>
   )
 }
@@ -917,6 +917,28 @@ function Formula({ latex }) {
   return <div className="formula" dangerouslySetInnerHTML={{ __html: html }} />
 }
 
+// Math inside normal text: $$...$$ and \[...\] as a block, $...$ and \(...\) inline.
+// A single $ counts only like in Pandoc: no space right after the opening $, none right before the closing
+// one, and no digit right after it. So "costs $20.30 per share, $2,030 in all" stays plain text.
+const MATH = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?=\S)[^$\n]*?\S\$(?!\d)|\$[^\s$]\$(?!\d))/
+
+function mathParts(text) {
+  return String(text ?? '').split(MATH).map((part, i) => {
+    if (i % 2 === 0) return { text: part }
+    const block = part.startsWith('$$') || part.startsWith('\\[')
+    const cut = part.startsWith('$$') || part.startsWith('\\[') || part.startsWith('\\(') ? 2 : 1
+    return { latex: part.slice(cut, -cut), block }
+  })
+}
+
+function MathText({ text }) {
+  return mathParts(text).map((p, i) => (p.latex === undefined ? p.text : (
+    <span key={i} className={p.block ? 'formula' : 'math'} dangerouslySetInnerHTML={{
+      __html: katex.renderToString(p.latex, { displayMode: p.block, throwOnError: false }),
+    }} />
+  )))
+}
+
 const chapterOf = (chapters, page) => chapters.findLast((c) => c.start <= page)
 
 // The selected text as one box per line: [left, top, width, height], each a part of the page size.
@@ -987,7 +1009,7 @@ function Notebook({ book, page, chapters, highlights, go, active, openChat, remo
                 ...count(g.cards.length, 'page summary', 'page summaries')].join(', ')}
             </span>
           </summary>
-          {g.guide && <p className="summary">{g.guide.summary}</p>}
+          {g.guide && <p className="summary"><MathText text={g.guide.summary} /></p>}
           {g.chats.length > 0 && (
             <>
               <h2>Chats</h2>
@@ -1025,14 +1047,14 @@ function Notebook({ book, page, chapters, highlights, go, active, openChat, remo
                   <li key={c.page_no} className="pagesum">
                     <span className="pages"><PageLink page={c.page_no} go={go} /></span>
                     {c.card.section && <span className="muted small"> {c.card.section}</span>}
-                    <ul>{c.bullets.map((b, i) => <li key={i}>{b}</li>)}</ul>
+                    <ul>{c.bullets.map((b, i) => <li key={i}><MathText text={b} /></li>)}</ul>
                     {c.card.formulas?.length > 0 && (
                       <ul className="formulas">
-                        {c.card.formulas.map((f, i) => <li key={i}><Formula latex={f.formula} />{f.meaning}</li>)}
+                        {c.card.formulas.map((f, i) => <li key={i}><Formula latex={f.formula} /><MathText text={f.meaning} /></li>)}
                       </ul>
                     )}
                     {c.card.concerns?.length > 0 && (
-                      <ul className="concerns">{c.card.concerns.map((x, i) => <li key={i}>{x}</li>)}</ul>
+                      <ul className="concerns">{c.card.concerns.map((x, i) => <li key={i}><MathText text={x} /></li>)}</ul>
                     )}
                   </li>
                 ))}
@@ -1130,7 +1152,8 @@ function WholePdf({ book, active, onBookChange, onProgress }) {
   )
 }
 
-const GUIDE_MAX_PAGES = 60 // same number as MAX_GUIDE_PAGES in app.py
+const GUIDE_PAGE_LIMIT = 150 // the most the server takes; same number as MAX_GUIDE_PAGES in app.py
+const GUIDE_PAGE_CHOICES = [20, 40, 60, 80, 100, 120, 150]
 
 // Every contents entry that holds this page, the widest first, with its first and last page.
 function sectionsAt(toc, page, numPages) {
@@ -1153,7 +1176,23 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
   // No table of contents (most research papers): the whole document is one part.
   const sections = toc.length > 0 ? sectionsAt(toc, page, numPages || 0)
     : numPages ? [{ id: -1, level: 1, title: 'Whole document', start: 1, end: numPages }] : []
-  const fits = (s) => s.end - s.start + 1 <= GUIDE_MAX_PAGES
+  // The longest part one guide may read. Longer means more time and LLM usage. Remembered in this browser.
+  const [maxPages, setMaxPages] = useState(() => {
+    try { return Math.min(Number(localStorage.getItem('guideMaxPages')) || 100, GUIDE_PAGE_LIMIT) } catch { return 100 }
+  })
+  const chooseMax = (n) => {
+    setMaxPages(n)
+    try { localStorage.setItem('guideMaxPages', n) } catch { /* not remembered */ }
+  }
+  const limit = (
+    <label className="guide-limit muted small">
+      Longest part for one guide:
+      <select value={maxPages} onChange={(e) => chooseMax(Number(e.target.value))}>
+        {GUIDE_PAGE_CHOICES.map((n) => <option key={n} value={n}>{n} pages</option>)}
+      </select>
+    </label>
+  )
+  const fits = (s) => s.end - s.start + 1 <= maxPages
   const [pickedId, setPickedId] = useState(null)
   const section = sections.find((s) => s.id === pickedId && fits(s)) || sections.find(fits)
   const range = section && `start=${section.start}&end=${section.end}`
@@ -1184,17 +1223,23 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
   if (book.status !== 'ready') return <p className="muted">Reading the book for the first time…</p>
   if (toc.length === 0 && !section) {
     return (
-      <p className="muted">
-        This PDF has no table of contents, and it is longer than {GUIDE_MAX_PAGES} pages, so it cannot be cut into chapters.
-      </p>
+      <div className="guide">
+        <p className="muted">
+          This PDF has no table of contents, and it is longer than {maxPages} pages, so it cannot be cut into chapters.
+        </p>
+        {maxPages < GUIDE_PAGE_LIMIT && limit}
+      </div>
     )
   }
   if (!section) {
     return (
-      <p className="muted">
-        This chapter is longer than {GUIDE_MAX_PAGES} pages, too long for one guide.
-        Go to a section inside it and open this tab again.
-      </p>
+      <div className="guide">
+        <p className="muted">
+          This chapter is longer than {maxPages} pages, too long for one guide.
+          {maxPages < GUIDE_PAGE_LIMIT ? ' Allow longer parts below, or go' : ' Go'} to a section inside it and open this tab again.
+        </p>
+        {maxPages < GUIDE_PAGE_LIMIT && limit}
+      </div>
     )
   }
 
@@ -1211,8 +1256,9 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
           ))}
         </select>
       )}
+      {limit}
       {state.loading && (asked === range
-        ? <p className="muted" role="status">Reading all {count} pages. This can take a minute or two…</p>
+        ? <p className="muted" role="status">Reading all {count} pages. This can take {count > 40 ? 'several minutes' : 'a minute or two'}…</p>
         : <div className="skeleton" role="status" aria-label="Looking for a saved guide"><span /><span /><span /></div>)}
       {state.error && (
         <p className="error">{state.error} <button onClick={() => setTries((t) => t + 1)}>Try again</button></p>
@@ -1227,12 +1273,12 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
       )}
       {guide?.ideas && (
         <>
-          <p className="summary">{guide.summary}</p>
+          <p className="summary"><MathText text={guide.summary} /></p>
           <h2>Key ideas</h2>
           {guide.ideas.map((idea, i) => (
             <div key={i} className="idea">
               <strong>{idea.title}</strong>
-              <p>{idea.explanation}</p>
+              <p><MathText text={idea.explanation} /></p>
               <span className="pages">{idea.pages.map((p) => <PageLink key={p} page={p} go={go} />)}</span>
             </div>
           ))}
@@ -1241,7 +1287,7 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
               <h2>Easy to miss</h2>
               <ul className="details">
                 {guide.details.map((d, i) => (
-                  <li key={i}>{d.text} {d.page && <span className="pages"><PageLink page={d.page} go={go} /></span>}</li>
+                  <li key={i}><MathText text={d.text} /> {d.page && <span className="pages"><PageLink page={d.page} go={go} /></span>}</li>
                 ))}
               </ul>
             </>
@@ -1251,7 +1297,7 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
             {guide.pages.map((p) => (
               <li key={p.page} className={p.value} aria-current={p.page === page ? 'true' : undefined}>
                 <span className="pages"><PageLink page={p.page} go={go} /></span>
-                <span><strong>{PAGE_VALUES[p.value]}</strong>{p.figure && ' (has a figure)'}. {p.note}</span>
+                <span><strong>{PAGE_VALUES[p.value]}</strong>{p.figure && ' (has a figure)'}. <MathText text={p.note} /></span>
               </li>
             ))}
           </ul>
@@ -1451,7 +1497,7 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
         )}
         {messages.map((m) => (
           <div key={m.id} className={`message ${m.role}`}>
-            <p>{m.text}</p>
+            <p><MathText text={m.text} /></p>
             {m.source_pages.length > 0 && (
               <p className="pages muted small">
                 Found on {m.source_pages.map((p) => <PageLink key={p} page={p} go={go} />)}
@@ -1574,7 +1620,7 @@ function PageCard({ book, page, version, onProfileChange, autoRead }) {
         <button onClick={regenerate} title="Explain this page again and replace the saved explanation">Regenerate</button>
       </div>
       {card.section && <p className="section muted small">{card.section}</p>}
-      <ul className="points">{card.bullets.map((b, i) => <li key={i}>{b}</li>)}</ul>
+      <ul className="points">{card.bullets.map((b, i) => <li key={i}><MathText text={b} /></li>)}</ul>
       <p className="muted small">
         Written for a reader who is {card.level === 'beginner' ? 'new to' : card.level === 'learning' ? 'learning' : 'comfortable with'}{' '}
         {card.skills.length > 0 ? card.skills.map((s) => skillName(s.skill)).join(' and ') : 'this topic'}.
@@ -1584,7 +1630,7 @@ function PageCard({ book, page, version, onProfileChange, autoRead }) {
           <h2>Formulas</h2>
           <dl>
             {card.formulas.map((f, i) => (
-              <div key={i}><dt><Formula latex={f.formula} /></dt><dd>{f.meaning}</dd></div>
+              <div key={i}><dt><Formula latex={f.formula} /></dt><dd><MathText text={f.meaning} /></dd></div>
             ))}
           </dl>
         </>
@@ -1592,7 +1638,7 @@ function PageCard({ book, page, version, onProfileChange, autoRead }) {
       {card.concerns?.length > 0 && (
         <>
           <h2>To question</h2>
-          <ul className="concerns">{card.concerns.map((c, i) => <li key={i}>{c}</li>)}</ul>
+          <ul className="concerns">{card.concerns.map((c, i) => <li key={i}><MathText text={c} /></li>)}</ul>
         </>
       )}
       <PageCheck book={book} page={page} />
@@ -1640,14 +1686,14 @@ function PageCheck({ book, page }) {
         const done = picked[qi] !== undefined
         return (
           <fieldset key={qi} className="question" disabled={done}>
-            <legend>{q.question}</legend>
+            <legend><MathText text={q.question} /></legend>
             {q.options.map((option, oi) => (
               <button key={oi} onClick={() => pick(qi, oi)} aria-pressed={picked[qi] === oi}
                 className={done && oi === q.correct ? 'right' : done && picked[qi] === oi ? 'wrong' : ''}>
-                {done && oi === q.correct && '✓ '}{done && picked[qi] === oi && oi !== q.correct && '✗ '}{option}
+                {done && oi === q.correct && '✓ '}{done && picked[qi] === oi && oi !== q.correct && '✗ '}<MathText text={option} />
               </button>
             ))}
-            {done && <p className="muted small">{q.why}</p>}
+            {done && <p className="muted small"><MathText text={q.why} /></p>}
           </fieldset>
         )
       })}
