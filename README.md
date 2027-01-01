@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Postgres-17-4169e1?logo=postgresql&logoColor=white" alt="Postgres 17">
   <img src="https://img.shields.io/badge/Qdrant-hybrid%20search-dc244c" alt="Qdrant">
   <img src="https://img.shields.io/badge/Docker-ready-2496ed?logo=docker&logoColor=white" alt="Docker">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="License: MIT"></a>
 </p>
 
 <p align="center"><strong>
@@ -306,4 +307,8 @@ API keys encrypted. *Export my data* and *Delete my account* are in Settings.
 
 ## License
 
-No license has been chosen yet. Until a `LICENSE` file is added, all rights are reserved by the author.
+Released under the [MIT License](LICENSE). You may use, change and share it, also commercially, as long as the
+copyright notice stays with the code.
+
+The books and papers you read stay under their own copyright. The app only keeps a copy for you, in your own
+instance.
