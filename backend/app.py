@@ -3,6 +3,7 @@ Accounts, sign-in and the Claude connection live in accounts.py.
 
 Run from this folder:  uvicorn app:app --port 8000
 """
+import base64
 import hashlib
 import os
 import re
@@ -915,7 +916,42 @@ def decline_suggestion(skill: str, user: dict = Depends(current_user)):
 # ---- chat ------------------------------------------------------------------
 
 HISTORY_MESSAGES = 6  # ponytail: only the last few messages are sent. Add a summary of older ones for long chats.
-MESSAGE_COLS = "id, role, text, page_no, source_pages, created_at"
+MESSAGE_COLS = "id, role, text, page_no, source_pages, images, created_at"
+MAX_PICTURES = 4                     # pictures per question. Same number as MAX_PICTURES in App.jsx.
+MAX_PICTURE_BYTES = 5 * 1024 * 1024  # Claude's own limit for one picture
+
+
+def read_pictures(data: list[str]) -> list[bytes]:
+    """The pictures a reader attached, checked: real base64, a picture type Claude reads, not too big."""
+    out = []
+    for item in data:
+        try:
+            raw = base64.b64decode(item, validate=True)
+        except ValueError:
+            raise HTTPException(422, "A picture could not be read. Attach it again.") from None
+        if len(raw) > MAX_PICTURE_BYTES:
+            raise HTTPException(413, "A picture is larger than 5 MB")
+        if not llm.image_type(raw):
+            raise HTTPException(415, "Only PNG, JPEG, GIF and WebP pictures work")
+        out.append(raw)
+    return out
+
+
+def picture_key(user_id: int, book_id: int, message_id: int, n: int) -> str:
+    # Under the book, so deleting the book or the account removes the pictures too.
+    return f"users/{user_id}/books/{book_id}/chat/{message_id}-{n}"
+
+
+@app.get("/api/messages/{message_id}/images/{n}")
+def message_picture(message_id: int, n: int, user: dict = Depends(current_user)):
+    rows = q("SELECT c.book_id, m.images FROM messages m JOIN chats c ON c.id = m.chat_id "
+             "WHERE m.id = %s AND c.user_id = %s", (message_id, user["id"]))
+    if not rows or not 0 <= n < rows[0]["images"]:
+        raise HTTPException(404, "Picture not found")
+    path = storage.local(picture_key(user["id"], rows[0]["book_id"], message_id, n))
+    with open(path, "rb") as f:
+        kind = llm.image_type(f.read(16)) or "application/octet-stream"
+    return FileResponse(path, media_type=kind, headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 class Ask(BaseModel):
@@ -929,6 +965,8 @@ class Ask(BaseModel):
     # The title of the guide's key idea the question was asked under. None: the chapter as a whole,
     # and Claude picks the idea it is about.
     anchor: str | None = Field(default=None, max_length=300)
+    # Pictures attached to the question (for example a screenshot of the book), base64 without a data: prefix.
+    images: list[str] = Field(default_factory=list, max_length=4)
 
 
 FOCUS_PAGES = 3  # full pages of the key idea given to Claude with a question about it
@@ -969,6 +1007,7 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
     if book["index_status"] != "ready":
         raise HTTPException(409, "Search is still being prepared for this book. Try again in a minute.")
     question = body.text.strip()
+    pictures = read_pictures(body.images)  # checked before any work is done
     history = []
     scope, anchor = None, None
     if body.chat_id is not None:
@@ -1002,7 +1041,8 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
     with llm_session(user):
         try:
             result, usage = llm.answer(question, body.page, text, hits, history, level, skills,
-                                       focus_image or page_image(book["file_path"], body.page), notes, focus)
+                                       focus_image or page_image(book["file_path"], body.page), notes, focus,
+                                       pictures)
         except llm.LLMError as e:
             raise HTTPException(502, str(e))  # nothing is saved; the reader can ask again
 
@@ -1026,10 +1066,16 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
         chat_id = body.chat_id or conn.execute(
             "INSERT INTO chats (user_id, book_id, title, start_page, end_page, anchor) VALUES (%s, %s, %s, %s, %s, %s) "
             "RETURNING id", (user["id"], book_id, question[:60], *(scope or (None, None)), anchor)).fetchone()["id"]
-        insert = (f"INSERT INTO messages (chat_id, role, text, page_no, source_pages) "
-                  f"VALUES (%s, %s, %s, %s, %s) RETURNING {MESSAGE_COLS}")
-        asked = conn.execute(insert, (chat_id, "user", question, body.page, [])).fetchone()
-        answered = conn.execute(insert, (chat_id, "assistant", result.answer, body.page, sources)).fetchone()
+        insert = (f"INSERT INTO messages (chat_id, role, text, page_no, source_pages, images) "
+                  f"VALUES (%s, %s, %s, %s, %s, %s) RETURNING {MESSAGE_COLS}")
+        asked = conn.execute(insert, (chat_id, "user", question, body.page, [], len(pictures))).fetchone()
+        answered = conn.execute(insert, (chat_id, "assistant", result.answer, body.page, sources, 0)).fetchone()
+        # Inside the transaction: if a picture cannot be saved, the question is not saved either.
+        for n, raw in enumerate(pictures):
+            tmp = storage.DATA / "users" / str(user["id"]) / f"picture-{secrets.token_hex(8)}.tmp"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(raw)
+            storage.put(picture_key(user["id"], book_id, asked["id"], n), tmp)
     log_usage(user["id"], "chat", usage)
     return {"chat_id": chat_id, "anchor": anchor, "messages": [asked, answered], "profile_note": note}
 

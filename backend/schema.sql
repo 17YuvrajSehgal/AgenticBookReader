@@ -236,3 +236,6 @@ WHERE last_opened_at IS NULL AND last_page > 1;
 
 -- A chat from a chapter guide belongs to one key idea (its title) and is shown folded under it. NULL: the whole chapter.
 ALTER TABLE chats ADD COLUMN IF NOT EXISTS anchor TEXT;
+
+-- How many pictures the reader attached to this question. They are files under the book: chat/<message id>-<n>.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS images INT NOT NULL DEFAULT 0;

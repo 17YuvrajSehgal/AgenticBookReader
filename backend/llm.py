@@ -51,13 +51,25 @@ class LLMError(Exception):
     pass
 
 
-def _call(system: str, prompt: str, shape: type[BaseModel], model: str, image: bytes | None = None,
+IMAGE_TYPES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"GIF8": "image/gif", b"RIFF": "image/webp"}
+
+
+def image_type(data: bytes) -> str | None:
+    """The media type from the file's first bytes, or None if it is not a picture Claude reads."""
+    for magic, kind in IMAGE_TYPES.items():
+        if data.startswith(magic) and (kind != "image/webp" or data[8:12] == b"WEBP"):
+            return kind
+    return None
+
+
+def _call(system: str, prompt: str, shape: type[BaseModel], model: str, image: bytes | list[bytes] | None = None,
           timeout: int = TIMEOUT_S):
-    """One fresh call with a strict output shape. Returns (a checked `shape` object, usage). Raises LLMError."""
-    content = [{"type": "text", "text": prompt}]
-    if image:
-        content.insert(0, {"type": "image", "source": {
-            "type": "base64", "media_type": "image/png", "data": base64.b64encode(image).decode()}})
+    """One fresh call with a strict output shape. Returns (a checked `shape` object, usage). Raises LLMError.
+    image: one picture or several; they come before the text, in this order."""
+    content = [{"type": "image", "source": {"type": "base64", "media_type": image_type(img) or "image/png",
+                                            "data": base64.b64encode(img).decode()}}
+               for img in ([image] if isinstance(image, bytes) else image or []) if img]
+    content.append({"type": "text", "text": prompt})
     conn = _conn.get() or {"provider": PROVIDER, "api_key": None}
     if conn["provider"] == "api":
         return _call_api(system, content, shape, model, timeout, conn.get("api_key"))
@@ -321,6 +333,8 @@ ANSWER_SYSTEM = """You answer a reader's question about a book they are reading.
 
 <focus>, when given, is the key idea of the chapter guide the reader is looking at while asking, with the full text of the pages it comes from. Answer about that idea first, using those pages.
 
+<reader_pictures>, when given, says the reader attached pictures to the question, often a screenshot of the book. Read them first. They may show text, code, a formula or a figure more cleanly than the book text you are given, which can be broken. What the pictures show from the book counts as the book.
+
 If the reader says they still do not understand, do not say the same thing again in other words. First find the step they are probably missing. Then try a new angle: a different comparison, a different example, or smaller steps.
 
 Output:
@@ -335,9 +349,10 @@ Output:
 
 def answer(question: str, page_no: int, page_text: str, hits: list[dict], history: list[dict],
            level: str, skills: list[str], image: bytes | None = None, notes: dict | None = None,
-           focus: dict | None = None) -> tuple[Answer, dict]:
+           focus: dict | None = None, pictures: list[bytes] | None = None) -> tuple[Answer, dict]:
     """Builds the fixed-size context (design section 7) and makes one call.
-    focus: {"title", "explanation", "pages": [(page_no, text)]}, the key idea the reader asks about."""
+    focus: {"title", "explanation", "pages": [(page_no, text)]}, the key idea the reader asks about.
+    pictures: what the reader attached to the question. They are sent after the page picture."""
     parts = [f"<current_page number=\"{page_no}\">\n{page_text[:4000]}\n</current_page>"]
     if focus:
         pages = "".join(f"\n<focus_page number=\"{n}\">\n{t[:4000]}\n</focus_page>" for n, t in focus["pages"])
@@ -362,9 +377,12 @@ def answer(question: str, page_no: int, page_text: str, hits: list[dict], histor
         talk = "\n".join(f"{m['role']}: {m['text'][:1200]}" for m in history)
         parts.append(f"<earlier_in_this_chat>\n{talk}\n</earlier_in_this_chat>")
     parts.append(f"<skills>\n{', '.join(skills)}\n</skills>")
+    if pictures:
+        parts.append(f"<reader_pictures>\nThe reader attached {len(pictures)} picture(s) to this question. "
+                     f"They are the last {len(pictures)} of the images above.\n</reader_pictures>")
     parts.append(f"<question>\n{question}\n</question>")
     system = ANSWER_SYSTEM.format(base=BASE_RULES, level=LEVEL_RULES[level])
-    return _call(system, "\n\n".join(parts), Answer, MODEL, image)
+    return _call(system, "\n\n".join(parts), Answer, MODEL, [image, *(pictures or [])])
 
 
 # ---- selected text: simplify, explain, define ------------------------------

@@ -1553,7 +1553,7 @@ function ChapterGuide({ book, page, toc, numPages, go, active }) {
               onAsked={loadThreads} focus={placed && !placeOf(placed) ? placed.at : null} />
             <AskBox placeholder="For example: How is RMSE different from MAE?"
               hint="The answer is saved under the key idea it is about."
-              onAsk={(text) => api(`/books/${book.id}/ask`, { method: 'POST', json: { text, page: section.start, start: section.start, end: section.end } })
+              onAsk={(text, images) => api(`/books/${book.id}/ask`, { method: 'POST', json: { text, images, page: section.start, start: section.start, end: section.end } })
                 .then((res) => loadThreads().then(() => setPlaced({ anchor: res.anchor, title: text, at: Date.now() })))} />
             {placed && (
               <p className="muted small" role="status">
@@ -1592,26 +1592,139 @@ function ideaFor(chat, ideas) {
   return best
 }
 
-// A small question box. onAsk(text) returns a promise; the box clears when it succeeds.
+// ---- pictures attached to a question (a screenshot of the book, for example) -------------------
+const MAX_PICTURES = 4     // same number as MAX_PICTURES in app.py
+const PICTURE_SIDE = 1568  // Claude looks at pictures at about this size; bigger only makes the upload slower
+const PICTURE_ONLY = 'Explain what is in this picture.' // the question when only a picture is sent
+
+// A picture made ready to send: PNG (sharp for text and code), at most PICTURE_SIDE pixels on its long side.
+async function readPicture(blob) {
+  const bitmap = await createImageBitmap(blob)
+  const scale = Math.min(1, PICTURE_SIDE / Math.max(bitmap.width, bitmap.height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(bitmap.width * scale)
+  canvas.height = Math.round(bitmap.height * scale)
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+  const url = canvas.toDataURL('image/png')
+  return { url, data: url.slice(url.indexOf(',') + 1) }
+}
+
+// Pictures for one question box: paste (Ctrl+V), Alt+V like Claude Code, drop, or the + Picture button.
+function usePictures() {
+  const [pictures, setPictures] = useState([])
+  const [error, setError] = useState('')
+  const add = (blobs) => {
+    const images = [...blobs].filter((b) => b.type.startsWith('image/'))
+    if (!images.length) return false
+    setError('')
+    Promise.all(images.map(readPicture)).then(
+      (read) => setPictures((had) => {
+        if (had.length + read.length > MAX_PICTURES) setError(`At most ${MAX_PICTURES} pictures per question.`)
+        return [...had, ...read].slice(0, MAX_PICTURES)
+      }),
+      () => setError('This picture could not be read.'))
+    return true
+  }
+  return {
+    pictures, error,
+    remove: (i) => setPictures((p) => p.filter((_, j) => j !== i)),
+    clear: () => setPictures([]),
+    onPaste: (e) => { add(e.clipboardData.files) }, // text in the clipboard still pastes as usual
+    onDrop: (e) => {
+      if (![...e.dataTransfer.files].some((f) => f.type.startsWith('image/'))) return
+      e.preventDefault()
+      add(e.dataTransfer.files)
+    },
+    // Alt+V reads the clipboard itself. The browser asks the reader once for permission.
+    onKeyDown: (e) => {
+      if (!e.altKey || e.key.toLowerCase() !== 'v') return false
+      e.preventDefault()
+      if (!navigator.clipboard?.read) { setError('This browser cannot read pictures with Alt+V. Use Ctrl+V.'); return true }
+      navigator.clipboard.read().then(async (items) => {
+        const blobs = []
+        for (const item of items) for (const type of item.types) if (type.startsWith('image/')) blobs.push(await item.getType(type))
+        if (!add(blobs)) setError('There is no picture in the clipboard. Take a screenshot first.')
+      }, () => setError('The browser did not allow reading the clipboard. Use Ctrl+V instead.'))
+      return true
+    },
+    attach: (files) => add(files),
+  }
+}
+
+// The pictures waiting to be sent, each with a button to take it out.
+function PictureTray({ pics }) {
+  return (
+    <>
+      {pics.pictures.length > 0 && (
+        <div className="pictures">
+          {pics.pictures.map((p, i) => (
+            <span key={i} className="picture">
+              <img src={p.url} alt={`Attached picture ${i + 1}`} />
+              <button type="button" onClick={() => pics.remove(i)} aria-label={`Remove picture ${i + 1}`}>✕</button>
+            </span>
+          ))}
+        </div>
+      )}
+      {pics.error && <p className="error small" role="alert">{pics.error}</p>}
+    </>
+  )
+}
+
+function AttachButton({ pics, disabled }) {
+  return (
+    <label className={`attach${disabled ? ' off' : ''}`} title="Add a picture. You can also paste one with Ctrl+V or Alt+V, or drop it here.">
+      + Picture
+      <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden disabled={disabled}
+        onChange={(e) => { pics.attach(e.target.files); e.target.value = '' }} />
+    </label>
+  )
+}
+
+// The pictures saved with a question, small; click one to see it full size.
+function SentPictures({ message }) {
+  if (!message.images) return null
+  return (
+    <div className="pictures sent">
+      {Array.from({ length: message.images }, (_, i) => (
+        <a key={i} className="picture" href={`/api/messages/${message.id}/images/${i}`} target="_blank" rel="noreferrer">
+          <img src={`/api/messages/${message.id}/images/${i}`} alt={`Picture ${i + 1} attached to this question`} loading="lazy" />
+        </a>
+      ))}
+    </div>
+  )
+}
+
+// A small question box. onAsk(text, pictures) returns a promise; the box clears when it succeeds.
 function AskBox({ placeholder, hint, onAsk, autoFocus }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const pics = usePictures()
+  const ready = text.trim() || pics.pictures.length > 0
   const submit = (e) => {
     e.preventDefault()
-    if (!text.trim() || busy) return
+    if (!ready || busy) return
     setBusy(true)
     setError('')
-    onAsk(text.trim()).then(() => setText(''), (err) => setError(err.message)).finally(() => setBusy(false))
+    onAsk(text.trim() || PICTURE_ONLY, pics.pictures.map((p) => p.data))
+      .then(() => { setText(''); pics.clear() }, (err) => setError(err.message))
+      .finally(() => setBusy(false))
   }
   return (
-    <form className="askbox" onSubmit={submit}>
+    <form className="askbox" onSubmit={submit} onDrop={pics.onDrop} onDragOver={(e) => e.preventDefault()}>
       <textarea rows="2" value={text} placeholder={placeholder} aria-label={placeholder} autoFocus={autoFocus}
-        disabled={busy} onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) e.currentTarget.form.requestSubmit() }} />
+        disabled={busy} onChange={(e) => setText(e.target.value)} onPaste={pics.onPaste}
+        onKeyDown={(e) => {
+          if (pics.onKeyDown(e)) return
+          if (e.key === 'Enter' && !e.shiftKey) e.currentTarget.form.requestSubmit()
+        }} />
+      <PictureTray pics={pics} />
       <div className="row">
         <span className="muted small" role="status">{busy ? 'Thinking… this takes a few seconds.' : hint}</span>
-        <button className="primary" disabled={busy || !text.trim()}>Ask</button>
+        <span className="actions">
+          <AttachButton pics={pics} disabled={busy} />
+          <button className="primary" disabled={busy || !ready}>Ask</button>
+        </span>
       </div>
       {error && <p className="error small" role="alert">{error}</p>}
     </form>
@@ -1642,9 +1755,9 @@ function IdeaQuestions({ book, section, anchor, page, threads, go, focus, onAske
     ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
   }, [focus])
 
-  const ask = (text) => {
+  const ask = (text, images) => {
     const last = threads.at(-1)
-    const json = last ? { text, page, chat_id: last.id } : { text, page, start: section.start, end: section.end, anchor }
+    const json = last ? { text, images, page, chat_id: last.id } : { text, images, page, start: section.start, end: section.end, anchor }
     return api(`/books/${book.id}/ask`, { method: 'POST', json }).then((res) => {
       setMessages((m) => [...(m || []), ...res.messages])
       setOpen(true)
@@ -1671,7 +1784,7 @@ function IdeaQuestions({ book, section, anchor, page, threads, go, focus, onAske
         <div className="qa-thread">
           {!messages && <p className="muted small">Loading…</p>}
           {messages?.map((m) => (m.role === 'user'
-            ? <p key={m.id} className="q">{m.text}</p>
+            ? <div key={m.id} className="q"><p>{m.text}</p><SentPictures message={m} /></div>
             : (
               <div key={m.id} className="a">
                 <p className="pre"><MathText text={m.text} /></p>
@@ -1789,15 +1902,18 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
   const current = chats.find((c) => c.id === chatId)
   const scope = current?.start_page ? { start: current.start_page, end: current.end_page } : null
 
+  const pics = usePictures()
   // chat: passed in when the chat was just changed and chatId is not updated yet.
   const ask = (question, scope, chat = chatId) => {
     setBusy(true)
     setError('')
     const where = !chat && scope ? { start: scope.start, end: scope.end } : {}
-    api(`/books/${book.id}/ask`, { method: 'POST', json: { text: question, page, whole_book: wholeBook, chat_id: chat, ...where } })
+    const images = pics.pictures.map((p) => p.data)
+    api(`/books/${book.id}/ask`, { method: 'POST', json: { text: question, images, page, whole_book: wholeBook, chat_id: chat, ...where } })
       .then((res) => {
         setMessages((m) => [...m, ...res.messages])
         setText('')
+        pics.clear()
         setNote(res.profile_note || '')
         if (res.profile_note) onProfileChange()
         if (!chat) {
@@ -1825,7 +1941,7 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
 
   const send = (e) => {
     e.preventDefault()
-    const question = text.trim()
+    const question = text.trim() || (pics.pictures.length ? PICTURE_ONLY : '')
     if (!question || busy) return
     ask(question, scope)
   }
@@ -1854,6 +1970,7 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
         {messages.map((m) => (
           <div key={m.id} className={`message ${m.role}`}>
             <p><MathText text={m.text} /></p>
+            <SentPictures message={m} />
             {m.source_pages.length > 0 && (
               <p className="pages muted small">
                 Found on {m.source_pages.map((p) => <PageLink key={p} page={p} go={go} />)}
@@ -1866,11 +1983,15 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
         {error && <p className="error">{error}</p>}
         <div ref={endRef} />
       </div>
-      <form onSubmit={send}>
+      <form onSubmit={send} onDrop={pics.onDrop} onDragOver={(e) => e.preventDefault()}>
         <textarea rows="2" value={text} aria-label="Your question"
-          placeholder={scope ? `Ask about pages ${scope.start} to ${scope.end}…` : `Ask about page ${page}…`}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) send(e) }} />
+          placeholder={scope ? `Ask about pages ${scope.start} to ${scope.end}…` : `Ask about page ${page}… (paste a screenshot with Ctrl+V)`}
+          onChange={(e) => setText(e.target.value)} onPaste={pics.onPaste}
+          onKeyDown={(e) => {
+            if (pics.onKeyDown(e)) return
+            if (e.key === 'Enter' && !e.shiftKey) send(e)
+          }} />
+        <PictureTray pics={pics} />
         <div className="row">
           {scope ? <span /> : (
             <label className="muted">
@@ -1878,7 +1999,10 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
               {' '}Search the whole book, not only pages 1–{page}
             </label>
           )}
-          <button className="primary" disabled={busy || !text.trim()}>Ask</button>
+          <span className="actions">
+            <AttachButton pics={pics} disabled={busy} />
+            <button className="primary" disabled={busy || !(text.trim() || pics.pictures.length)}>Ask</button>
+          </span>
         </div>
       </form>
     </>
