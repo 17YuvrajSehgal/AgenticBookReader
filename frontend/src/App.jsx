@@ -386,14 +386,65 @@ function Admin({ user }) {
 // File names make poor titles: "[O'Reilly] AI Engineering_Building..." Shown cleaner, saved as is.
 const cleanTitle = (title) => title.replace(/^\[[^\]]*\]\s*/, '').replaceAll('_', ' ')
 
+const number = (n) => Number(n).toLocaleString('en-US')
+const compact = (n) => Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n)
+
+function ago(date) {
+  if (!date) return ''
+  const days = Math.floor((Date.now() - new Date(date)) / 86400000)
+  if (days <= 0) return 'today'
+  if (days === 1) return 'yesterday'
+  return days < 30 ? `${days} days ago` : new Date(date).toLocaleDateString('en-CA')
+}
+
+// How far the reader is: page 1 is 0%, the last page 100%.
+const progressOf = (b) => (b.page_count > 1 ? Math.round(((b.last_page - 1) / (b.page_count - 1)) * 100) : 0)
+const plural = (n, one, many = one + 's') => `${number(n)} ${n === 1 ? one : many}`
+
+const SHELVES = [
+  ['all', 'All books', () => true],
+  ['reading', 'Reading now', (b) => b.last_opened_at && progressOf(b) < 100],
+  ['books', 'Books', (b) => b.kind !== 'paper'],
+  ['papers', 'Research papers', (b) => b.kind === 'paper'],
+]
+
+function bookStatus(b) {
+  if (b.status === 'error') return ['error', 'Could not read']
+  if (b.status !== 'ready') return ['busy', 'Reading the file…']
+  if (b.index_status === 'ready') return ['ok', 'Search ready']
+  if (b.index_status === 'error') return ['error', 'Search failed']
+  return ['busy', 'Preparing search…']
+}
+
+// Page 1 of the PDF. If it cannot be drawn, a plain cover with the title instead.
+function Cover({ book }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) return <span className="cover-plain">{cleanTitle(book.title)}</span>
+  // A page wider than 3:4 would be cut at the sides by the cover shape, so it is shown whole instead.
+  return <img src={`/api/books/${book.id}/cover?v=${book.file_version ?? 0}`} alt="" loading="lazy" onError={() => setFailed(true)}
+    onLoad={(e) => e.currentTarget.classList.toggle('wide', e.currentTarget.naturalWidth / e.currentTarget.naturalHeight > 0.8)} />
+}
+
+// The home page: every book as a cover with its progress, a shelf list and search on the side, and reading stats.
 function Library({ user, onOpen, onLogout, onSettings }) {
-  const [books, setBooks] = useState([])
+  const [books, setBooks] = useState(null)
+  const [usage, setUsage] = useState(null)
+  const [shelf, setShelf] = useState('all') // a shelf id, or 'stats'
+  const [query, setQuery] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     api('/books').then(setBooks, (err) => setError(err.message))
+    api('/usage').then(setUsage, () => {})
   }, [])
+
+  // While a book is still being prepared, look again now and then, so its badge changes by itself.
+  useEffect(() => {
+    if (!books?.some((b) => b.status === 'parsing' || ['pending', 'indexing'].includes(b.index_status))) return
+    const timer = setTimeout(() => api('/books').then(setBooks, () => {}), 3000)
+    return () => clearTimeout(timer)
+  }, [books])
 
   const upload = (e) => {
     const file = e.target.files[0]
@@ -408,103 +459,226 @@ function Library({ user, onOpen, onLogout, onSettings }) {
   }
 
   const removeBook = (book) => {
-    if (!window.confirm(`Delete “${book.title}” with its notes and chats? This cannot be undone.`)) return
+    if (!window.confirm(`Delete “${cleanTitle(book.title)}” with its notes and chats? This cannot be undone.`)) return
     api(`/books/${book.id}`, { method: 'DELETE' }).then(
       () => setBooks((all) => all.filter((b) => b.id !== book.id)),
       (err) => setError(err.message),
     )
   }
 
+  const all = books ?? []
+  const [, shelfTitle, onShelf] = SHELVES.find(([id]) => id === shelf) || ['stats', 'Reading stats', () => true]
+  const words = query.trim().toLowerCase()
+  const shown = all.filter((b) => onShelf(b) && cleanTitle(b.title).toLowerCase().includes(words))
+  const latest = all.find((b) => b.last_opened_at && b.status === 'ready')
+
   return (
-    <div className="center">
-      <h1>My books</h1>
-      {!user.connection && (
-        <div className="suggestion">
-          <p>To get pages explained, connect Claude first: add your Anthropic API key.</p>
-          <button className="primary" onClick={onSettings}>Connect Claude</button>
-        </div>
-      )}
-      {books.length === 0 && !error && (
-        <p className="lede">No books yet. Add a PDF and start on page 1.</p>
-      )}
-      <label className="button primary">
-        {busy ? 'Uploading…' : 'Add a PDF book'}
-        <input type="file" accept="application/pdf" hidden disabled={busy} onChange={upload} />
-      </label>
-      {error && <p className="error">{error}</p>}
-      {books.length > 0 && (
-        <ul className="books">
-          {books.map((b) => (
-            <li key={b.id}>
-              <button className="title" onClick={() => onOpen(b)}>{cleanTitle(b.title)}</button>
-              <span className="place muted small">
-                {b.status === 'ready' ? (
-                  <>
-                    <progress value={b.last_page} max={b.page_count} aria-label="How far you are in this book" />
-                    page {b.last_page} of {b.page_count}
-                  </>
-                ) : b.status === 'error' ? 'Could not read this file' : 'Getting the book ready…'}
-              </span>
-              <button className="quiet small" onClick={() => removeBook(b)} aria-label={`Delete ${cleanTitle(b.title)}`}>Delete</button>
-            </li>
+    <div className="home">
+      <aside className="home-side">
+        <div className="brand">Reading Companion</div>
+        <label className="search">
+          <span aria-hidden="true">⌕</span>
+          <input type="search" placeholder="Search your books" value={query} aria-label="Search your books"
+            onChange={(e) => { setQuery(e.target.value); if (shelf === 'stats') setShelf('all') }} />
+        </label>
+        <nav aria-label="Shelves">
+          {SHELVES.map(([id, label, test]) => (
+            <button key={id} className="shelf" aria-current={shelf === id ? 'page' : undefined} onClick={() => setShelf(id)}>
+              <span>{label}</span><span className="count">{books ? all.filter(test).length : ''}</span>
+            </button>
           ))}
-        </ul>
-      )}
-      <Usage />
-      <div className="account small">
-        <span className="muted">{user.name || user.email}</span>
-        <ThemeToggle />
-        <button className="link" onClick={onSettings}>Settings</button>
-        <button className="link" onClick={onLogout}>Sign out</button>
-      </div>
+          <button className="shelf" aria-current={shelf === 'stats' ? 'page' : undefined} onClick={() => setShelf('stats')}>
+            <span>Reading stats</span>
+          </button>
+        </nav>
+        <div className="side-foot">
+          <button className="shelf" onClick={onSettings}><span>Settings</span></button>
+          <ThemeToggle />
+          <div className="who small">
+            <span title={user.email}>{user.name || user.email}</span>
+            <button className="link" onClick={onLogout}>Sign out</button>
+          </div>
+        </div>
+      </aside>
+
+      <main className="home-main">
+        <header>
+          <h1>{shelfTitle}</h1>
+          <label className="button primary add">
+            {busy ? 'Uploading…' : '+ Add a book'}
+            <input type="file" accept="application/pdf" hidden disabled={busy} onChange={upload} />
+          </label>
+        </header>
+        {!user.connection && (
+          <div className="suggestion connect">
+            <p>To get pages explained, connect Claude first: add your Anthropic API key.</p>
+            <button className="primary" onClick={onSettings}>Connect Claude</button>
+          </div>
+        )}
+        {error && <p className="error" role="alert">{error}</p>}
+
+        {shelf === 'stats' ? <Stats books={all} usage={usage} /> : (
+          <>
+            {shelf === 'all' && !words && latest && (
+              <section className="continue" aria-label="Continue reading">
+                <button className="cover" onClick={() => onOpen(latest)} aria-label={`Continue ${cleanTitle(latest.title)}`}>
+                  <Cover book={latest} />
+                </button>
+                <div>
+                  <p className="eyebrow">Continue reading · opened {ago(latest.last_opened_at)}</p>
+                  <h2>{cleanTitle(latest.title)}</h2>
+                  <div className="progress-row">
+                    <progress value={progressOf(latest)} max="100" aria-label="How far you are in this book" />
+                    <span>{progressOf(latest)}%</span>
+                  </div>
+                  <p className="muted">
+                    Page {latest.last_page} of {latest.page_count}
+                    {latest.summaries > 0 && ` · ${plural(latest.summaries, 'page')} explained`}
+                    {latest.highlights > 0 && ` · ${plural(latest.highlights, 'highlight')}`}
+                    {latest.chats > 0 && ` · ${plural(latest.chats, 'chat')}`}
+                  </p>
+                  <button className="primary" onClick={() => onOpen(latest)}>Continue at page {latest.last_page}</button>
+                </div>
+              </section>
+            )}
+            {books && shown.length === 0 && (
+              <div className="empty">
+                {all.length === 0
+                  ? <><h2>Your shelf is empty</h2><p>Add a PDF book or paper. Every page can then be explained in simple words.</p></>
+                  : <p className="muted">No books here{words && ` match “${query.trim()}”`}.</p>}
+              </div>
+            )}
+            <ul className="shelf-grid">
+              {shown.map((b) => {
+                const [tone, label] = bookStatus(b)
+                const p = progressOf(b)
+                return (
+                  <li key={b.id} className="book">
+                    <button className="cover" onClick={() => onOpen(b)} aria-label={`Open ${cleanTitle(b.title)}`}>
+                      <Cover book={b} />
+                      <span className={`badge ${tone}`}>{label}</span>
+                      {b.last_opened_at && <span className="bar" aria-hidden="true"><span style={{ width: `${p}%` }} /></span>}
+                    </button>
+                    <button className="remove" onClick={() => removeBook(b)} aria-label={`Delete ${cleanTitle(b.title)}`} title="Delete this book">✕</button>
+                    <strong className="book-title" title={cleanTitle(b.title)}>{cleanTitle(b.title)}</strong>
+                    <div className="tags small">
+                      <span className="tag">{b.kind === 'paper' ? 'Paper' : 'Book'}</span>
+                      {b.last_opened_at ? <span className="pct">{p}%</span> : <span className="tag new">New</span>}
+                      <span className="muted">{b.page_count ? `${b.page_count} pages` : ''}</span>
+                    </div>
+                    <p className="muted small">
+                      {[b.summaries > 0 && `${b.summaries} explained`, b.highlights > 0 && `${b.highlights} highlighted`,
+                        b.chats > 0 && plural(b.chats, 'chat')].filter(Boolean).join(' · ') || ' '}
+                    </p>
+                    <p className="muted small">{b.last_opened_at ? `Opened ${ago(b.last_opened_at)}` : `Added ${ago(b.created_at)}`}</p>
+                  </li>
+                )
+              })}
+            </ul>
+          </>
+        )}
+      </main>
     </div>
   )
 }
 
-const number = (n) => Number(n).toLocaleString('en-US')
+const FEATURE_NAMES = {
+  page_card: 'Page summaries', page_card_premade: 'Pages made ahead', page_card_regenerated: 'Regenerated pages',
+  page_card_whole_pdf: 'Whole-PDF runs', page_skills: 'Skill tags', chapter_guide: 'Chapter guides',
+  chapter_guide_regenerated: 'Regenerated guides', chat: 'Chat answers', page_check: 'Check myself',
+  simplify: 'Simplify', explain: 'Explain', define: 'Define',
+}
 
-// How much of the LLM each feature used. Loaded only when opened.
-function Usage() {
-  const [usage, setUsage] = useState(null)
-  const load = (e) => {
-    if (e.target.open) api('/usage').then(setUsage, () => {})
-  }
-  const cardTokens = usage?.by_feature
-    .filter((f) => f.feature.startsWith('page_'))
-    .reduce((sum, f) => sum + f.tokens_in + f.tokens_out, 0)
+// Numbers about the reader's books and their LLM use. No LLM call: everything is counted from saved rows.
+function Stats({ books, usage }) {
+  const sum = (key) => books.reduce((n, b) => n + Number(b[key] || 0), 0)
+  const features = usage?.by_feature ?? []
+  const tokens = features.reduce((n, f) => n + f.tokens_in + f.tokens_out, 0)
+  const calls = features.reduce((n, f) => n + f.calls, 0)
+  // The last 14 days, with empty days as 0. ponytail: server days are UTC dates; off by one near midnight.
+  const byDay = Object.fromEntries((usage?.by_day ?? []).map((d) => [d.day, d.tokens_in + d.tokens_out]))
+  const days = Array.from({ length: 14 }, (_, i) => {
+    const d = new Date(Date.now() - (13 - i) * 86400000)
+    const key = d.toISOString().slice(0, 10)
+    return { key, label: d.toLocaleDateString('en-US', { weekday: 'narrow' }), date: d.toLocaleDateString('en-CA'), tokens: byDay[key] || 0 }
+  })
+  const peak = Math.max(1, ...days.map((d) => d.tokens))
+  // Tokens per feature, grouped under readable names.
+  const groups = Object.values(features.reduce((acc, f) => {
+    const name = FEATURE_NAMES[f.feature] || f.feature.replaceAll('_', ' ')
+    const g = acc[name] ||= { name, tokens: 0, calls: 0, ms: 0 }
+    g.tokens += f.tokens_in + f.tokens_out
+    g.calls += f.calls
+    g.ms += f.avg_ms * f.calls
+    return acc
+  }, {})).sort((a, b) => b.tokens - a.tokens)
+  const opened = books.filter((b) => b.last_opened_at).sort((a, b) => progressOf(b) - progressOf(a))
+
+  const tiles = [
+    ['Books', books.length, `${books.filter((b) => b.kind === 'paper').length} papers`],
+    ['Pages explained', usage?.pages_explained ?? sum('summaries'), `in ${books.filter((b) => b.summaries > 0).length} books`],
+    ['Highlights', sum('highlights'), 'across all books'],
+    ['Chats', sum('chats'), `${sum('guides')} chapter guides`],
+    ['LLM tokens', tokens, `${number(calls)} calls in all`],
+  ]
   return (
-    <details className="usage" onToggle={load}>
-      <summary>LLM usage</summary>
-      {usage && usage.by_feature.length === 0 && <p className="muted">No LLM calls yet.</p>}
-      {usage && usage.by_feature.length > 0 && (
-        <>
-          {usage.pages_explained > 0 && (
-            <p className="muted">
-              {number(usage.pages_explained)} pages explained, about {number(Math.round(cardTokens / usage.pages_explained))} tokens per page.
+    <div className="stats">
+      <div className="tiles">
+        {tiles.map(([label, value, note]) => (
+          <div key={label} className="tile">
+            <span className="muted small">{label}</span>
+            <strong title={number(value)}>{compact(value)}</strong>
+            <span className="muted small">{note}</span>
+          </div>
+        ))}
+      </div>
+
+      <section className="panel">
+        <h2>Activity, last 14 days</h2>
+        <p className="muted small">LLM tokens used per day</p>
+        <div className="chart" role="img" aria-label="LLM tokens per day for the last 14 days">
+          {days.map((d) => (
+            <div key={d.key} className="day" title={`${d.date}: ${number(d.tokens)} tokens`}>
+              <span className="col"><span style={{ height: `${(d.tokens / peak) * 100}%` }} className={d.tokens ? '' : 'none'} /></span>
+              <span className="muted small">{d.label}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <div className="two">
+        <section className="panel">
+          <h2>Where the tokens go</h2>
+          {groups.length === 0 && <p className="muted">No LLM calls yet.</p>}
+          <ul className="bars">
+            {groups.map((g) => (
+              <li key={g.name}>
+                <div className="row"><span>{g.name}</span><span className="muted small">{compact(g.tokens)} · {plural(g.calls, 'call')} · {(g.ms / g.calls / 1000).toFixed(1)} s each</span></div>
+                <span className="track"><span style={{ width: `${(g.tokens / (groups[0]?.tokens || 1)) * 100}%` }} /></span>
+              </li>
+            ))}
+          </ul>
+          {usage?.pages_explained > 0 && (
+            <p className="muted small">
+              About {compact(Math.round(features.filter((f) => f.feature.startsWith('page_')).reduce((n, f) => n + f.tokens_in + f.tokens_out, 0) / usage.pages_explained))} tokens per explained page.
             </p>
           )}
-          <table>
-            <thead><tr><th>Feature</th><th>Model</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Avg time</th></tr></thead>
-            <tbody>
-              {usage.by_feature.map((f) => (
-                <tr key={f.feature + f.model}>
-                  <td>{f.feature.replaceAll('_', ' ')}</td><td>{f.model}</td><td>{number(f.calls)}</td>
-                  <td>{number(f.tokens_in)}</td><td>{number(f.tokens_out)}</td><td>{(f.avg_ms / 1000).toFixed(1)} s</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <table>
-            <thead><tr><th>Day</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th></tr></thead>
-            <tbody>
-              {usage.by_day.map((d) => (
-                <tr key={d.day}><td>{d.day}</td><td>{number(d.calls)}</td><td>{number(d.tokens_in)}</td><td>{number(d.tokens_out)}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-    </details>
+        </section>
+
+        <section className="panel">
+          <h2>How far you are</h2>
+          {opened.length === 0 && <p className="muted">Open a book and your progress shows up here.</p>}
+          <ul className="bars">
+            {opened.map((b) => (
+              <li key={b.id}>
+                <div className="row"><span className="clip" title={cleanTitle(b.title)}>{cleanTitle(b.title)}</span><span className="muted small">{progressOf(b)}%</span></div>
+                <span className="track"><span style={{ width: `${progressOf(b)}%` }} /></span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+    </div>
   )
 }
 

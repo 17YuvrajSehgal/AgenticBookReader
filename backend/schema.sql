@@ -224,3 +224,12 @@ CREATE TABLE IF NOT EXISTS usage_log (
 ALTER TABLE books ADD COLUMN IF NOT EXISTS pdf_highlights_taken BOOLEAN NOT NULL DEFAULT false;
 -- Goes up when the app changes a book's file, so browsers fetch the new one instead of a saved copy.
 ALTER TABLE books ADD COLUMN IF NOT EXISTS file_version INT NOT NULL DEFAULT 0;
+
+-- When the reader last opened the book. The home page sorts by it and shows "2 days ago".
+ALTER TABLE books ADD COLUMN IF NOT EXISTS last_opened_at TIMESTAMPTZ;
+-- Books read before this column existed: their latest activity is the best guess of when they were last opened.
+UPDATE books b SET last_opened_at = coalesce(greatest(
+    (SELECT max(created_at) FROM page_cards WHERE book_id = b.id),
+    (SELECT max(m.created_at) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.book_id = b.id),
+    (SELECT max(created_at) FROM highlights WHERE book_id = b.id)), b.created_at)
+WHERE last_opened_at IS NULL AND last_page > 1;

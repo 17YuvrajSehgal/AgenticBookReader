@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="120" viewBox="0 0 760 120" role="img" aria-label="Reading Companion">
+  <!-- An open book with a spark: the page, explained. -->
+  <g transform="translate(18 14)">
+    <path d="M46 20 C32 10 14 8 2 12 V84 C14 80 32 82 46 92 Z" fill="#eef3ff" stroke="#2563eb" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M46 20 C60 10 78 8 90 12 V84 C78 80 60 82 46 92 Z" fill="#ffffff" stroke="#2563eb" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M12 30 H36 M12 42 H36 M12 54 H30" stroke="#9db7f5" stroke-width="4" stroke-linecap="round"/>
+    <path d="M56 30 H80 M56 42 H80" stroke="#9db7f5" stroke-width="4" stroke-linecap="round"/>
+    <path d="M56 54 H76" stroke="#ffd43b" stroke-width="9" stroke-linecap="round" opacity="0.9"/>
+    <path d="M86 -2 l4 10 l10 4 l-10 4 l-4 10 l-4 -10 l-10 -4 l10 -4 z" fill="#2563eb"/>
+  </g>
+  <text x="138" y="70" font-family="Georgia, 'Times New Roman', serif" font-size="52" font-weight="700" fill="#1f2328">Reading Companion</text>
+  <text x="140" y="102" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" fill="#5c6470">every page explained, in simple words</text>
+</svg>

@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
+import pymupdf
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 from psycopg.types.json import Jsonb
@@ -149,7 +150,34 @@ def index_job(book_id: int) -> None:
 
 @app.get("/api/books")
 def list_books(user: dict = Depends(current_user)):
-    return q(f"SELECT {BOOK_COLS} FROM books WHERE user_id = %s ORDER BY created_at DESC", (user["id"],))
+    """Every book with what the home page shows: when it was last opened, and what was saved for it."""
+    cols = ", ".join(f"b.{c}" for c in BOOK_COLS.split(", "))
+    return q(f"SELECT {cols}, b.last_opened_at, "
+             "(SELECT count(DISTINCT page_no) FROM page_cards c WHERE c.book_id = b.id) AS summaries, "
+             "(SELECT count(*) FROM highlights h WHERE h.book_id = b.id) AS highlights, "
+             "(SELECT count(*) FROM chats c WHERE c.book_id = b.id) AS chats, "
+             "(SELECT count(*) FROM chapter_guides g WHERE g.book_id = b.id) AS guides "
+             "FROM books b WHERE b.user_id = %s ORDER BY coalesce(b.last_opened_at, b.created_at) DESC",
+             (user["id"],))
+
+
+COVER_WIDTH = 360  # pixels: sharp at the home page's card size on a high-density screen
+
+
+@app.get("/api/books/{book_id}/cover")
+def book_cover(book_id: int, user: dict = Depends(current_user)):
+    """Page 1 of the PDF as a small PNG, made once per file version and kept next to the book."""
+    book = get_book(book_id, user)
+    path = Path(book["file_path"]).with_name(f"cover-{book['file_version']}.png")
+    if not path.exists():
+        with pymupdf.open(book["file_path"]) as doc:
+            first = doc[0]
+            pix = first.get_pixmap(matrix=pymupdf.Matrix(COVER_WIDTH / first.rect.width, COVER_WIDTH / first.rect.width))
+        tmp = path.with_suffix(".part")  # never serve half a file
+        pix.save(str(tmp), output="png")
+        tmp.replace(path)
+    # The address carries the file version (?v=), so a changed file gets a new cover; this one never changes.
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 @app.post("/api/books")
@@ -233,7 +261,8 @@ class LastPage(BaseModel):
 
 @app.put("/api/books/{book_id}/last_page")
 def set_last_page(book_id: int, body: LastPage, user: dict = Depends(current_user)):
-    q("UPDATE books SET last_page = %s WHERE id = %s AND user_id = %s", (max(1, body.page), book_id, user["id"]))
+    q("UPDATE books SET last_page = %s, last_opened_at = now() WHERE id = %s AND user_id = %s",
+      (max(1, body.page), book_id, user["id"]))
     return {}
 
 

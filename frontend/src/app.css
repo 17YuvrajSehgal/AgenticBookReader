@@ -76,13 +76,6 @@ button.quiet { border-color: transparent; color: var(--pencil); padding: 0.2rem 
 .center input[type="email"] { font-size: 1.1rem; padding: 0.6rem 0.8rem; }
 .center .primary { align-self: flex-start; font-size: 1.05rem; padding: 0.6rem 1.2rem; }
 
-.books { list-style: none; padding: 0; margin: 0.5rem 0 0; border-top: 1px solid var(--line); }
-.books li { display: grid; grid-template-columns: 1fr auto; gap: 0.2rem 1rem; align-items: center; padding: 0.9rem 0; border-bottom: 1px solid var(--line); }
-.books .title { font: 600 1.15rem/1.35 var(--read); text-align: left; border: 0; padding: 0; text-decoration: none; }
-.books .title:hover { text-decoration: underline; text-decoration-color: var(--accent-ink); text-decoration-thickness: 2px; text-underline-offset: 4px; }
-.books .place { grid-column: 1; display: flex; align-items: center; gap: 0.7rem; }
-.books progress { width: 9rem; }
-.books .quiet { grid-row: 1 / span 2; grid-column: 2; }
 .account { display: flex; flex-wrap: wrap; gap: 0.4rem 1.2rem; align-items: baseline; margin-top: 1rem; }
 .account span { margin-right: auto; }
 
@@ -118,12 +111,6 @@ progress::-webkit-progress-bar { background: var(--line); }
 progress::-webkit-progress-value { background: var(--accent-ink); }
 progress::-moz-progress-bar { background: var(--accent-ink); }
 
-.usage summary { cursor: pointer; color: var(--pencil); }
-.usage table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin: 0.6rem 0 1rem; font-variant-numeric: tabular-nums; }
-.usage th, .usage td { text-align: right; padding: 0.3rem 0.4rem; border-bottom: 1px solid var(--line); }
-.usage th { color: var(--pencil); font-weight: 400; }
-.usage th:first-child, .usage td:first-child { text-align: left; }
-.center:has(.usage[open]) { max-width: 46rem; }
 
 /* ---- reader frame ---- */
 .reader { height: 100vh; display: flex; flex-direction: column; }
@@ -359,3 +346,122 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
   .invite { margin-top: 1rem; }
 }
 span.formula { display: block; }   /* a $$...$$ block inside text gets its own line */
+/* ---- home: the shelf ------------------------------------------------------------------
+   The covers are the colourful thing here; everything around them stays quiet. */
+.home { min-height: 100vh; display: grid; grid-template-columns: 15.5rem 1fr; }
+.home-side {
+  position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 1.1rem;
+  padding: 1.4rem 0.9rem 1rem; background: var(--panel); border-right: 1px solid var(--line);
+}
+.home-side .brand { font: 600 1.15rem/1.2 var(--read); padding: 0 0.6rem; }
+.home-side .search { display: flex; align-items: center; gap: 0.4rem; padding: 0 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--desk); }
+.home-side .search span { color: var(--pencil); font-size: 1.1rem; }
+.home-side .search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 0.45rem 0; font-size: 0.95rem; }
+.home-side .search input:focus-visible { outline: none; }
+.home-side .search:focus-within { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
+.home-side nav { display: flex; flex-direction: column; gap: 0.1rem; }
+.shelf {
+  display: flex; justify-content: space-between; align-items: center; width: 100%; text-align: left;
+  border: 0; border-radius: 7px; padding: 0.5rem 0.6rem; color: var(--pencil);
+}
+.shelf:hover { background: var(--desk); }
+.shelf[aria-current] { background: var(--desk); color: var(--ink); font-weight: 700; box-shadow: inset 3px 0 0 var(--accent-ink); }
+.shelf .count { font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 0.5rem; }
+.side-foot .quiet { align-self: flex-start; }
+.who { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.6rem 0.6rem 0; border-top: 1px solid var(--line); color: var(--pencil); }
+.who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who .link { white-space: nowrap; }
+
+.home-main { padding: 1.6rem clamp(1rem, 3vw, 2.6rem) 4rem; min-width: 0; }
+.home-main > header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1.4rem; }
+.home-main .add { font-size: 0.95rem; }
+.home-main .connect { max-width: 46rem; }
+
+/* The last book opened, large. */
+.continue {
+  display: flex; gap: 1.6rem; align-items: center; max-width: 52rem; margin-bottom: 2.2rem;
+  padding: 1.2rem; background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+}
+.continue .cover { flex: 0 0 7.5rem; }
+.continue h2 { font: 600 1.45rem/1.25 var(--read); color: var(--ink); margin: 0.2rem 0 0.7rem; }
+.continue .eyebrow { margin: 0; color: var(--accent-ink); font-size: 0.85rem; font-weight: 700; }
+.continue .progress-row { display: flex; align-items: center; gap: 0.7rem; margin-bottom: 0.4rem; font-variant-numeric: tabular-nums; }
+.continue progress { flex: 1; max-width: 22rem; height: 6px; }
+.continue .primary { margin-top: 0.5rem; }
+
+/* Covers: a real page, standing like a book. */
+.shelf-grid { list-style: none; margin: 0; padding: 0; display: grid; gap: 2rem 1.6rem; grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); }
+.book { position: relative; display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.cover {
+  position: relative; display: block; width: 100%; aspect-ratio: 3 / 4; padding: 0; overflow: hidden;
+  border: 0; border-radius: 3px 6px 6px 3px; background: #fff;
+  box-shadow: inset 4px 0 0 rgb(0 0 0 / 0.07), 0 1px 2px rgb(0 0 0 / 0.18), 0 10px 24px rgb(0 0 0 / 0.16);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cover { transition: transform 0.15s, box-shadow 0.15s; }
+  .book .cover:hover { transform: translateY(-3px); box-shadow: inset 4px 0 0 rgb(0 0 0 / 0.07), 0 2px 4px rgb(0 0 0 / 0.18), 0 16px 32px rgb(0 0 0 / 0.22); }
+}
+.cover img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
+/* A first page wider than a book cover (slides, a landscape paper) is shown whole, not cut at the sides. */
+.cover img.wide { object-fit: contain; object-position: center; }
+.cover-plain {
+  display: flex; align-items: center; justify-content: center; height: 100%; padding: 1rem; text-align: center;
+  font: 600 1rem/1.3 var(--read); color: #1f2328; background: linear-gradient(160deg, #eef3ff, #dfe7f6);
+}
+.badge {
+  position: absolute; top: 0.45rem; left: 0.45rem; padding: 0.12rem 0.5rem; border-radius: 999px;
+  font-size: 0.72rem; font-weight: 700; color: #fff; background: rgb(60 64 72 / 0.85);
+}
+.badge.ok { background: rgb(26 127 71 / 0.9); }
+.badge.error { background: rgb(192 53 43 / 0.92); }
+.cover .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgb(0 0 0 / 0.15); }
+.cover .bar span { display: block; height: 100%; background: var(--accent); }
+.book .remove {
+  position: absolute; top: 0.4rem; right: 0.4rem; width: 1.7rem; height: 1.7rem; padding: 0; border: 0; border-radius: 50%;
+  background: rgb(0 0 0 / 0.55); color: #fff; font-size: 0.75rem; opacity: 0;
+}
+.book:hover .remove, .book .remove:focus-visible { opacity: 1; }
+.book-title { margin-top: 0.55rem; font: 600 0.95rem/1.3 var(--ui); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tags { display: flex; align-items: center; gap: 0.45rem; }
+.tag { padding: 0.05rem 0.45rem; border-radius: 4px; background: var(--line); color: var(--ink); font-size: 0.75rem; }
+.tag.new { background: var(--accent); color: var(--on-accent); }
+.tags .pct { font-weight: 700; font-variant-numeric: tabular-nums; }
+.book p { margin: 0; }
+.empty { max-width: 30rem; padding: 3rem 0; }
+.empty h2 { font: 600 1.4rem/1.3 var(--read); color: var(--ink); margin: 0 0 0.5rem; }
+
+/* Reading stats. */
+.stats { display: flex; flex-direction: column; gap: 1.4rem; max-width: 64rem; }
+.tiles { display: grid; gap: 0.9rem; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); }
+.tile, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.tile { display: flex; flex-direction: column; gap: 0.15rem; padding: 0.9rem 1rem; }
+.tile strong { font: 600 2rem/1.15 var(--read); font-variant-numeric: tabular-nums; }
+.panel { padding: 1.1rem 1.2rem; }
+.panel h2 { margin: 0 0 0.2rem; color: var(--ink); font: 600 1.1rem/1.3 var(--read); }
+.chart { display: grid; grid-template-columns: repeat(14, 1fr); gap: 0.4rem; height: 11rem; margin-top: 0.8rem; }
+.chart .day { display: flex; flex-direction: column; align-items: center; gap: 0.3rem; min-width: 0; }
+.chart .col { flex: 1; width: 100%; display: flex; align-items: flex-end; }
+.chart .col span { width: 100%; min-height: 3px; border-radius: 4px 4px 1px 1px; background: var(--accent); }
+.chart .col span.none { background: var(--line); }
+.two { display: grid; gap: 1.4rem; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); }
+.bars { list-style: none; margin: 0.8rem 0 0.4rem; padding: 0; display: flex; flex-direction: column; gap: 0.75rem; }
+.bars .row { display: flex; justify-content: space-between; gap: 0.8rem; font-size: 0.9rem; margin-bottom: 0.25rem; }
+.bars .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bars .track { display: block; height: 7px; border-radius: 4px; background: var(--desk); overflow: hidden; }
+.bars .track span { display: block; height: 100%; border-radius: 4px; background: var(--accent-ink); }
+
+@media (max-width: 820px) {
+  /* minmax(0, 1fr): the shelf row scrolls by itself instead of making the page wider than the phone. */
+  .home { grid-template-columns: minmax(0, 1fr); }
+  .home-side { min-width: 0; }
+  .continue .cover { flex: none; width: 7rem; }
+  .home-side { position: static; height: auto; gap: 0.7rem; padding: 0.9rem; border-right: 0; border-bottom: 1px solid var(--line); }
+  .home-side nav { flex-direction: row; overflow-x: auto; }
+  .shelf { width: auto; white-space: nowrap; gap: 0.4rem; }
+  .side-foot { flex-direction: row; flex-wrap: wrap; align-items: center; margin-top: 0; }
+  .who { border-top: 0; padding: 0; margin-left: auto; }
+  .continue { flex-direction: column; align-items: flex-start; }
+  .shelf-grid { grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 1.6rem 1rem; }
+  .book .remove { opacity: 1; }
+}
