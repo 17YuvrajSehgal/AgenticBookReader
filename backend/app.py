@@ -1,70 +1,52 @@
-"""Reading Companion backend: login, upload, page view, cached page cards, search and chat.
+"""Reading Companion backend: upload, page view, cached page cards, search and chat.
+Accounts, sign-in and the Claude connection live in accounts.py.
 
 Run from this folder:  uvicorn app:app --port 8000
-Without SMTP_HOST the login has no check, so the app must then only listen on localhost.
 """
 import hashlib
 import os
 import re
 import secrets
-import smtplib
 import sys
 import threading
 import time
 from contextlib import asynccontextmanager
-from email.message import EmailMessage
 from pathlib import Path
 from typing import Literal
 
-from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
-from psycopg.rows import dict_row
+import pymupdf
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Response, UploadFile
+from fastapi.responses import FileResponse
 from psycopg.types.json import Jsonb
-from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+import accounts
 import llm
 import reader_profile as profile
 import search
 import storage
-from parsing import chapters, figure_pages, page_image, parse_pdf, toc
+from accounts import current_user, llm_session
+from db import pool, q
+from parsing import chapters, figure_pages, page_image, parse_pdf, take_highlights, toc, with_highlights
 
 HERE = Path(__file__).parent
-# Login by magic link is on when SMTP_HOST is set. APP_URL is where the reader opens the app.
-SMTP_HOST = os.environ.get("SMTP_HOST")
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
-SMTP_USER = os.environ.get("SMTP_USER")
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD")
-MAIL_FROM = os.environ.get("MAIL_FROM", "Reading Companion <no-reply@localhost>")
-APP_URL = os.environ.get("APP_URL", "http://127.0.0.1:5173").rstrip("/")
-LINK_MINUTES = 15
-LINKS_PER_EMAIL = 5  # unused links one email may have at a time
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://reader:reader@127.0.0.1:5433/reader")  # not "localhost": it tries IPv6 first and hangs
+# The built frontend (npm run build). When it exists, this server shows the app too: one address,
+# one cookie, no CORS. In development Vite serves the frontend instead.
+FRONTEND = Path(os.environ.get("FRONTEND_DIR", HERE.parent / "frontend" / "dist"))
 MAX_UPLOAD = 500 * 1024 * 1024
 PREMAKE_PAGES = int(os.environ.get("PREMAKE_PAGES", "2"))  # cards made ahead of the reader. 0 turns it off.
 PREMAKE_AFTER_S = 5   # the reader must still be on the page after this long before the next cards are made
 MIN_PAGE_CHARS = 40  # below this the page has no real text (blank or scanned)
-
-# check: test a connection before using it. After the laptop sleeps, the saved connections are dead;
-# without this the first requests after waking up fail.
-pool = ConnectionPool(DATABASE_URL, kwargs={"row_factory": dict_row, "autocommit": True}, open=False,
-                      check=ConnectionPool.check_connection)
-# ponytail: one LLM call at a time for the whole app. Make it per account when there are many users.
-llm_lock = threading.Lock()
-
-
-def q(sql: str, params: tuple = ()) -> list[dict]:
-    with pool.connection() as conn:
-        cur = conn.execute(sql, params or None)  # None: a "%" in SQL without parameters is plain text
-        return cur.fetchall() if cur.description else []
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     pool.open(wait=True, timeout=15)
     q((HERE / "schema.sql").read_text())
-    if not SMTP_HOST:
-        print("WARNING: SMTP_HOST is not set. Anyone can log in as any email. Keep this on localhost.", file=sys.stderr)
+    accounts.setup()
+    # Books added before highlights were imported from PDFs: do it once now.
+    for b in q("SELECT id, file_path FROM books WHERE NOT pdf_highlights_taken AND file_path <> ''"):
+        import_pdf_highlights(b["id"], b["file_path"])
     # A crash during parsing leaves books in 'parsing'. Start those again.
     for b in q("SELECT id, file_path FROM books WHERE status = 'parsing' AND file_path <> ''"):
         threading.Thread(target=ingest, args=(b["id"], b["file_path"]), daemon=True).start()
@@ -76,101 +58,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
-
-
-# ---- users and login -------------------------------------------------------
-
-class Login(BaseModel):
-    email: str
-
-
-def sha(token: str) -> str:
-    """Session and link tokens are saved only as a hash. A leaked database cannot be used to log in."""
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def current_user(session: str | None = Cookie(None)) -> dict:
-    rows = q("SELECT u.id, u.email FROM sessions s JOIN users u ON u.id = s.user_id "
-             "WHERE s.token = %s AND s.expires_at > now()", (sha(session or ""),))
-    if not rows:
-        raise HTTPException(401, "Not logged in")
-    return rows[0]
-
-
-def start_session(response: Response, email: str) -> dict:
-    """Create the user if new, and set the session cookie."""
-    user = q("INSERT INTO users (email) VALUES (%s) ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email "
-             "RETURNING id, email", (email,))[0]
-    token = secrets.token_urlsafe(32)
-    q("DELETE FROM sessions WHERE expires_at < now()")
-    q("INSERT INTO sessions (token, user_id, expires_at) VALUES (%s, %s, now() + interval '30 days')",
-      (sha(token), user["id"]))
-    response.set_cookie("session", token, max_age=30 * 86400, httponly=True, samesite="lax",
-                        secure=APP_URL.startswith("https"))
-    return user
-
-
-def send_mail(to: str, subject: str, text: str) -> None:
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = MAIL_FROM, to, subject
-    msg.set_content(text)
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
-        smtp.ehlo()
-        if smtp.has_extn("starttls"):
-            smtp.starttls()
-        if SMTP_USER:
-            smtp.login(SMTP_USER, SMTP_PASSWORD or "")
-        smtp.send_message(msg)
-
-
-@app.post("/api/login")
-def login(body: Login, response: Response):
-    email = body.email.strip().lower()
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 254:
-        raise HTTPException(422, "Please type a valid email")
-    if not SMTP_HOST:  # local use: no check
-        return start_session(response, email)
-
-    q("DELETE FROM login_tokens WHERE expires_at < now()")
-    if q("SELECT count(*) AS n FROM login_tokens WHERE email = %s", (email,))[0]["n"] >= LINKS_PER_EMAIL:
-        raise HTTPException(429, "Too many login links. Use the last one we sent, or wait 15 minutes.")
-    token = secrets.token_urlsafe(32)
-    q("INSERT INTO login_tokens (token_hash, email, expires_at) VALUES (%s, %s, now() + make_interval(mins => %s))",
-      (sha(token), email, LINK_MINUTES))
-    try:
-        send_mail(email, "Your Reading Companion login link",
-                  f"Open this link to log in. It works once, for {LINK_MINUTES} minutes.\n\n"
-                  f"{APP_URL}/api/login/verify?token={token}\n\n"
-                  "If you did not ask for this, you can ignore this email.")
-    except (OSError, smtplib.SMTPException) as e:
-        q("DELETE FROM login_tokens WHERE token_hash = %s", (sha(token),))
-        raise HTTPException(502, "Could not send the login email. Try again later.") from e
-    return {"sent": True}
-
-
-@app.get("/api/login/verify")
-def verify_login(token: str):
-    """The link from the email. It works once."""
-    # ponytail: a mail scanner that opens links can use the link up before the reader does.
-    # If that happens, change this to a page with a "Log in" button that POSTs the token.
-    rows = q("DELETE FROM login_tokens WHERE token_hash = %s AND expires_at > now() RETURNING email", (sha(token),))
-    if not rows:
-        raise HTTPException(400, "This login link is not valid any more. Ask for a new one.")
-    response = RedirectResponse(APP_URL + "/", status_code=303)
-    start_session(response, rows[0]["email"])
-    return response
-
-
-@app.get("/api/me")
-def me(user: dict = Depends(current_user)):
-    return user
-
-
-@app.post("/api/logout")
-def logout(response: Response, session: str | None = Cookie(None)):
-    q("DELETE FROM sessions WHERE token = %s", (sha(session or ""),))
-    response.delete_cookie("session")
-    return {}
+app.include_router(accounts.router)
 
 
 @app.get("/api/export")
@@ -179,7 +67,7 @@ def export_data(response: Response, user: dict = Depends(current_user)):
     uid = (user["id"],)
     response.headers["Content-Disposition"] = 'attachment; filename="reading-companion-export.json"'
     return {
-        "user": q("SELECT email, created_at FROM users WHERE id = %s", uid)[0],
+        "user": q("SELECT email, name, role, created_at FROM users WHERE id = %s", uid)[0],
         "skills": q("SELECT skill, level, source, updated_at FROM reader_skills WHERE user_id = %s ORDER BY skill", uid),
         "skill_history": q("SELECT skill, old_level, new_level, source, changed_at FROM skill_history "
                            "WHERE user_id = %s ORDER BY id", uid),
@@ -196,20 +84,9 @@ def export_data(response: Response, user: dict = Depends(current_user)):
     }
 
 
-@app.delete("/api/me")
-def delete_account(response: Response, user: dict = Depends(current_user)):
-    """Remove the reader and everything that belongs to them: rows, search index, files."""
-    search.delete("user_id", user["id"])
-    q("DELETE FROM login_tokens WHERE email = %s", (user["email"],))
-    q("DELETE FROM users WHERE id = %s", (user["id"],))  # every other table follows by ON DELETE CASCADE
-    storage.delete(f"users/{user['id']}")
-    response.delete_cookie("session")
-    return {}
-
-
 # ---- books -----------------------------------------------------------------
 
-BOOK_COLS = "id, title, kind, status, index_status, error, page_count, last_page, created_at"
+BOOK_COLS = "id, title, kind, status, index_status, error, page_count, last_page, file_version, created_at"
 
 
 def get_book(book_id: int, user: dict) -> dict:
@@ -220,6 +97,25 @@ def get_book(book_id: int, user: dict) -> dict:
     if book["file_path"]:
         book["file_path"] = storage.local(book["file_path"])  # the storage key becomes a real file path
     return book
+
+
+def import_pdf_highlights(book_id: int, key: str) -> None:
+    """Highlights another tool saved in the PDF become app highlights, so the reader can remove them here.
+    They are taken out of the app's copy of the file, never out of the reader's own file."""
+    try:
+        path = storage.local(key)
+        found = take_highlights(path)
+        with pool.connection() as conn, conn.transaction():
+            with conn.cursor() as cur:
+                cur.executemany("INSERT INTO highlights (book_id, page_no, color, text, rects) VALUES (%s, %s, %s, %s, %s)",
+                                [(book_id, h["page"], h["color"], h["text"], Jsonb(h["rects"])) for h in found])
+            conn.execute("UPDATE books SET pdf_highlights_taken = true WHERE id = %s", (book_id,))
+            if found:
+                conn.execute("UPDATE books SET file_version = file_version + 1 WHERE id = %s", (book_id,))
+                storage.put(key, Path(path + ".new"))  # inside the transaction: if this fails, nothing is saved
+    except Exception as e:  # noqa: BLE001  a book with odd annotations must still open
+        # Not marked as done: nothing was saved, so it is tried again at the next start.
+        print(f"Could not import the PDF highlights of book {book_id}: {e}", file=sys.stderr)
 
 
 def ingest(book_id: int, key: str) -> None:
@@ -254,7 +150,34 @@ def index_job(book_id: int) -> None:
 
 @app.get("/api/books")
 def list_books(user: dict = Depends(current_user)):
-    return q(f"SELECT {BOOK_COLS} FROM books WHERE user_id = %s ORDER BY created_at DESC", (user["id"],))
+    """Every book with what the home page shows: when it was last opened, and what was saved for it."""
+    cols = ", ".join(f"b.{c}" for c in BOOK_COLS.split(", "))
+    return q(f"SELECT {cols}, b.last_opened_at, "
+             "(SELECT count(DISTINCT page_no) FROM page_cards c WHERE c.book_id = b.id) AS summaries, "
+             "(SELECT count(*) FROM highlights h WHERE h.book_id = b.id) AS highlights, "
+             "(SELECT count(*) FROM chats c WHERE c.book_id = b.id) AS chats, "
+             "(SELECT count(*) FROM chapter_guides g WHERE g.book_id = b.id) AS guides "
+             "FROM books b WHERE b.user_id = %s ORDER BY coalesce(b.last_opened_at, b.created_at) DESC",
+             (user["id"],))
+
+
+COVER_WIDTH = 360  # pixels: sharp at the home page's card size on a high-density screen
+
+
+@app.get("/api/books/{book_id}/cover")
+def book_cover(book_id: int, user: dict = Depends(current_user)):
+    """Page 1 of the PDF as a small PNG, made once per file version and kept next to the book."""
+    book = get_book(book_id, user)
+    path = Path(book["file_path"]).with_name(f"cover-{book['file_version']}.png")
+    if not path.exists():
+        with pymupdf.open(book["file_path"]) as doc:
+            first = doc[0]
+            pix = first.get_pixmap(matrix=pymupdf.Matrix(COVER_WIDTH / first.rect.width, COVER_WIDTH / first.rect.width))
+        tmp = path.with_suffix(".part")  # never serve half a file
+        pix.save(str(tmp), output="png")
+        tmp.replace(path)
+    # The address carries the file version (?v=), so a changed file gets a new cover; this one never changes.
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 @app.post("/api/books")
@@ -291,6 +214,7 @@ def upload_book(file: UploadFile, background: BackgroundTasks, user: dict = Depe
             q("DELETE FROM books WHERE id = %s", (book_id,))  # no book row without its file
             raise
         q("UPDATE books SET file_path = %s WHERE id = %s", (key, book_id))
+        import_pdf_highlights(book_id, key)  # before the reader opens it, so the file is already the final one
         background.add_task(ingest, book_id, key)
         return q(f"SELECT {BOOK_COLS} FROM books WHERE id = %s", (book_id,))[0]
     finally:
@@ -305,7 +229,20 @@ def book_info(book_id: int, user: dict = Depends(current_user)):
 
 @app.get("/api/books/{book_id}/file")
 def book_file(book_id: int, user: dict = Depends(current_user)):
-    return FileResponse(get_book(book_id, user)["file_path"], media_type="application/pdf")
+    # no-cache: the browser checks for a newer file each time (a cheap 304 when nothing changed).
+    # The app also puts file_version in the address, so a changed file is always fetched again.
+    return FileResponse(get_book(book_id, user)["file_path"], media_type="application/pdf",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/books/{book_id}/download")
+def book_with_highlights(book_id: int, user: dict = Depends(current_user)):
+    """The PDF with the reader's highlights written in, so Edge, Acrobat and others show them too."""
+    book = get_book(book_id, user)
+    marks = q("SELECT page_no, color, text, rects FROM highlights WHERE book_id = %s ORDER BY page_no, id", (book_id,))
+    name = re.sub(r"[^A-Za-z0-9]+", "-", book["title"]).strip("-")[:80] or "book"
+    return Response(with_highlights(book["file_path"], marks), media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}-highlighted.pdf"'})
 
 
 @app.delete("/api/books/{book_id}")
@@ -324,7 +261,8 @@ class LastPage(BaseModel):
 
 @app.put("/api/books/{book_id}/last_page")
 def set_last_page(book_id: int, body: LastPage, user: dict = Depends(current_user)):
-    q("UPDATE books SET last_page = %s WHERE id = %s AND user_id = %s", (max(1, body.page), book_id, user["id"]))
+    q("UPDATE books SET last_page = %s, last_opened_at = now() WHERE id = %s AND user_id = %s",
+      (max(1, body.page), book_id, user["id"]))
     return {}
 
 
@@ -400,7 +338,7 @@ def make_card(book: dict, page_no: int, user: dict, level: str | None = None, fe
         return card
     if only_saved:
         return {"not_made": True}
-    with llm_lock:
+    with llm_session(user):
         if not fresh and (card := cached()):  # another request made it while this one waited
             return card
         try:
@@ -495,6 +433,8 @@ def run_pages(book: dict, user: dict, job: dict) -> None:
                 job["empty" if card.get("no_text") else "done"].append(n)
             except HTTPException as e:
                 job["failed"].append({"page": n, "error": str(e.detail)})
+                if e.status_code == 409:  # no Claude connection: every next page would fail the same way
+                    break
             except Exception as e:  # noqa: BLE001  the run must end in a clear state, whatever happened
                 job["failed"].append({"page": n, "error": str(e)[:300]})
     finally:
@@ -623,7 +563,7 @@ def explain_selection(book_id: int, page_no: int, body: Selection, user: dict = 
 
     if note := cached():
         return note
-    with llm_lock:
+    with llm_session(user):
         if note := cached():
             return note
         try:
@@ -650,7 +590,7 @@ def page_check(book_id: int, page_no: int, user: dict = Depends(current_user)):
 
     if check := cached():
         return check
-    with llm_lock:
+    with llm_session(user):
         if check := cached():
             return check
         image = page_image(book["file_path"], page_no)
@@ -666,7 +606,9 @@ def page_check(book_id: int, page_no: int, user: dict = Depends(current_user)):
     return cached()
 
 
-MAX_GUIDE_PAGES = 60  # about 60,000 input tokens for a dense book. Same number as GUIDE_MAX_PAGES in App.jsx.
+# The most pages one guide may read: about 150,000 input tokens for a dense book. The reader picks a lower
+# limit in the Chapter tab (default 100). Same number as GUIDE_PAGE_LIMIT in App.jsx.
+MAX_GUIDE_PAGES = 150
 
 
 @app.get("/api/books/{book_id}/guide")
@@ -700,7 +642,7 @@ def chapter_guide(book_id: int, start: int, end: int, only_saved: bool = False, 
              (book_id, start, end))
     level = profile.page_level([s["level"] for s in skill_rows(user["id"], [t["skill"] for t in tags])])
     figures = figure_pages(book["file_path"], start, end)
-    with llm_lock:  # ponytail: a long call (up to minutes). Page cards wait behind it; see llm_lock.
+    with llm_session(user):  # a long call (up to minutes). This reader's other LLM calls wait behind it.
         if not fresh and (guide := cached()):
             return guide
         try:
@@ -857,7 +799,7 @@ def skills_of_page(book_id: int, page_no: int, text: str, user: dict) -> list[st
         return tags
     if not text.strip():
         return []
-    with llm_lock:
+    with llm_session(user):
         if (tags := saved()) is not None:
             return tags
         try:
@@ -1030,7 +972,7 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
     # The search found the pages. What the reader saved on those pages is read straight from the database.
     notes = reader_notes(book, user["id"], body.page, sorted({h["page_no"] for h in hits} | {body.page}), body.chat_id,
                          scope)
-    with llm_lock:
+    with llm_session(user):
         try:
             result, usage = llm.answer(question, body.page, text, hits, history, level, skills,
                                        page_image(book["file_path"], body.page), notes)
@@ -1060,3 +1002,17 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
         answered = conn.execute(insert, (chat_id, "assistant", result.answer, body.page, sources)).fetchone()
     log_usage(user["id"], "chat", usage)
     return {"chat_id": chat_id, "messages": [asked, answered], "profile_note": note}
+
+
+# ---- the built frontend ------------------------------------------------------
+# Last, so every /api route above wins. Any other path gets index.html: the app decides what to show.
+
+if FRONTEND.is_dir():
+    @app.get("/{path:path}", include_in_schema=False)
+    def frontend(path: str):
+        if path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        file = (FRONTEND / path).resolve()
+        if path and file.is_file() and FRONTEND.resolve() in file.parents:  # never a file outside the folder
+            return FileResponse(file)
+        return FileResponse(FRONTEND / "index.html")

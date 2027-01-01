@@ -44,68 +44,407 @@ function ThemeToggle() {
   )
 }
 
-export default function App() {
-  const [user, setUser] = useState(undefined) // undefined = still checking, null = logged out
-  const [book, setBook] = useState(null)
-
-  useEffect(() => {
-    api('/me').then(setUser, () => setUser(null))
-  }, [])
-
-  if (user === undefined) return null
-  if (!user) return <Login onLogin={setUser} />
-  if (book) return <Reader book={book} onClose={() => setBook(null)} />
-  // After "delete my account" the logout call gets a 401. The reader is logged out either way.
-  const logout = () => api('/logout', { method: 'POST' }).catch(() => {}).then(() => setUser(null))
-  return <Library user={user} onOpen={setBook} onLogout={logout} />
+// Read once at start: links from emails and Google come back to the app with these.
+const START = new URLSearchParams(window.location.search)
+if (START.toString()) window.history.replaceState(null, '', window.location.pathname)
+const LINK_ERRORS = {
+  link: 'This link is not valid any more. Ask for a new one.',
+  google: 'Signing in with Google did not work. Try again.',
+  closed: 'New accounts are closed on this server. Ask the admin.',
+  disabled: 'This account is turned off. Ask the admin.',
 }
 
-function Login({ onLogin }) {
+export default function App() {
+  const [user, setUser] = useState(undefined) // undefined = still checking, null = signed out
+  const [book, setBook] = useState(null)
+  const [view, setView] = useState('library') // library | settings
+  const [resetToken, setResetToken] = useState(START.get('reset') && START.get('token'))
+
+  const loadMe = () => api('/me').then(setUser, () => setUser(null))
+  useEffect(() => { loadMe() }, [])
+
+  if (resetToken) return <ResetPassword token={resetToken} onDone={(u) => { setResetToken(null); setUser(u); loadMe() }} />
+  if (user === undefined) return null
+  if (!user) return <Login onLogin={loadMe} startError={LINK_ERRORS[START.get('error')]} />
+  // After "delete my account" the logout call gets a 401. The reader is signed out either way.
+  const logout = () => api('/logout', { method: 'POST' }).catch(() => {}).then(() => { setUser(null); setView('library') })
+  if (view === 'settings') {
+    return <Settings user={user} onUser={loadMe} onBack={() => { setView('library'); loadMe() }} onLogout={logout} />
+  }
+  if (book) return <Reader book={book} onClose={() => setBook(null)} />
+  return <Library user={user} onOpen={setBook} onLogout={logout} onSettings={() => setView('settings')} />
+}
+
+// Sign in with a password, an email link or Google; or make an account.
+function Login({ onLogin, startError }) {
+  const [mode, setMode] = useState('signin') // signin | register | link | forgot
   const [email, setEmail] = useState('')
-  const [error, setError] = useState('')
-  const [sent, setSent] = useState(false)
+  const [password, setPassword] = useState('')
+  const [name, setName] = useState('')
+  const [error, setError] = useState(startError || '')
+  const [sent, setSent] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [options, setOptions] = useState({})
+  useEffect(() => { api('/auth/options').then(setOptions, () => {}) }, [])
+
+  const go = (next) => { setMode(next); setError('') }
   const submit = (e) => {
     e.preventDefault()
     setError('')
-    // With real login on, the server sends a link by email. On a local setup it logs in at once.
-    api('/login', { method: 'POST', json: { email } }).then(
-      (res) => (res.sent ? setSent(true) : onLogin(res)),
-      (err) => setError(err.message),
-    )
+    setBusy(true)
+    const [path, json, done] = {
+      signin: ['/login/password', { email, password }, null],
+      register: ['/register', { email, password, name }, 'We sent a link to confirm your email. Open it in this browser to finish.'],
+      link: ['/login/link', { email }, 'We sent a sign-in link. Open it in this browser. It works once, for 15 minutes.'],
+      forgot: ['/password/forgot', { email }, 'If this email has an account, we sent a link to choose a new password.'],
+    }[mode]
+    api(path, { method: 'POST', json })
+      .then((res) => (res.sent
+        ? setSent(options.mail ? done : 'No email was sent: this server has no mail server set up yet. '
+          + 'The link is printed in the window where the backend runs. Copy it into this browser.')
+        : onLogin()),
+        (err) => setError(err.message))
+      .finally(() => setBusy(false))
   }
+
   if (sent) {
     return (
       <div className="center">
-        <h1>Check your email</h1>
-        <p className="lede">We sent a login link to {email}. Open it in this browser. It works once, for 15 minutes.</p>
-        <button className="link" onClick={() => setSent(false)}>Use another email</button>
+        <h1>{options.mail ? 'Check your email' : 'Get the link from the server'}</h1>
+        <p className="lede">{sent}</p>
+        <button className="link" onClick={() => { setSent(''); go('signin') }}>Back to sign in</button>
       </div>
     )
   }
+  const titles = { signin: 'Sign in', register: 'Create an account', link: 'Sign in with an email link', forgot: 'Reset your password' }
+  const buttons = { signin: 'Sign in', register: 'Create account', link: 'Email me a link', forgot: 'Email me a reset link' }
   return (
-    <form className="center" onSubmit={submit}>
+    <form className="center auth" onSubmit={submit}>
       <h1>Reading Companion</h1>
       <p className="lede">Open a book. Get each page explained in simple words, and ask when you forget something.</p>
-      <label htmlFor="email">Your email</label>
-      <input id="email" type="email" required autoFocus value={email} onChange={(e) => setEmail(e.target.value)} />
-      <button className="primary">Start reading</button>
-      {error && <p className="error">{error}</p>}
+      <h2>{titles[mode]}</h2>
+      {mode === 'register' && (
+        <>
+          <label htmlFor="name">Your name <span className="muted">(optional)</span></label>
+          <input id="name" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+        </>
+      )}
+      <label htmlFor="email">Email</label>
+      <input id="email" type="email" required autoFocus autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+      {(mode === 'signin' || mode === 'register') && (
+        <>
+          <label htmlFor="password">Password {mode === 'register' && <span className="muted">(at least 8 characters)</span>}</label>
+          <input id="password" type="password" required minLength={mode === 'register' ? 8 : undefined}
+            autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+            value={password} onChange={(e) => setPassword(e.target.value)} />
+        </>
+      )}
+      <button className="primary" disabled={busy}>{busy ? 'Please wait…' : buttons[mode]}</button>
+      {error && <p className="error" role="alert">{error}</p>}
+      {options.google && mode !== 'forgot' && (
+        <a className="button google" href="/api/auth/google">Continue with Google</a>
+      )}
+      <div className="auth-links small">
+        {mode !== 'signin' && <button type="button" className="link" onClick={() => go('signin')}>Sign in with a password</button>}
+        {mode !== 'link' && <button type="button" className="link" onClick={() => go('link')}>Email me a sign-in link</button>}
+        {mode === 'signin' && <button type="button" className="link" onClick={() => go('forgot')}>Forgot your password?</button>}
+        {mode !== 'register' && options.registration !== false && (
+          <button type="button" className="link" onClick={() => go('register')}>Create an account</button>
+        )}
+      </div>
       <div className="account small"><ThemeToggle /></div>
     </form>
+  )
+}
+
+// The page a reset link from the email opens.
+function ResetPassword({ token, onDone }) {
+  const [password, setPassword] = useState('')
+  const [again, setAgain] = useState('')
+  const [error, setError] = useState('')
+  const submit = (e) => {
+    e.preventDefault()
+    if (password !== again) return setError('The two passwords are not the same.')
+    api('/password/reset', { method: 'POST', json: { token, password } }).then(onDone, (err) => setError(err.message))
+  }
+  return (
+    <form className="center auth" onSubmit={submit}>
+      <h1>Choose a new password</h1>
+      <p className="lede">After this you are signed in here, and signed out everywhere else.</p>
+      <label htmlFor="new-password">New password <span className="muted">(at least 8 characters)</span></label>
+      <input id="new-password" type="password" required minLength={8} autoFocus autoComplete="new-password"
+        value={password} onChange={(e) => setPassword(e.target.value)} />
+      <label htmlFor="again">The same password again</label>
+      <input id="again" type="password" required autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} />
+      <button className="primary">Save password</button>
+      {error && <p className="error" role="alert">{error}</p>}
+    </form>
+  )
+}
+
+// Account, Claude connection and (for admins) the list of accounts.
+function Settings({ user, onUser, onBack, onLogout }) {
+  return (
+    <div className="center settings">
+      <button className="quiet back" onClick={onBack}>‹ My books</button>
+      <h1>Settings</h1>
+      <ClaudeConnection user={user} onChange={onUser} />
+      <AccountSettings user={user} onUser={onUser} onLogout={onLogout} />
+      {['owner', 'admin'].includes(user.role) && <Admin user={user} />}
+    </div>
+  )
+}
+
+function ClaudeConnection({ user, onChange }) {
+  const [conn, setConn] = useState(null)
+  const [key, setKey] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const load = () => api('/connection').then(setConn, (err) => setError(err.message))
+  useEffect(() => { load() }, [])
+  const done = (res) => { setConn(res); setKey(''); onChange() }
+  const run = (promise) => {
+    setBusy(true)
+    setError('')
+    promise.then(done, (err) => setError(err.message)).finally(() => setBusy(false))
+  }
+  const saveKey = (e) => {
+    e.preventDefault()
+    run(api('/connection/key', { method: 'PUT', json: { key } }))
+  }
+  if (!conn) return <section><h2>Claude</h2>{error ? <p className="error">{error}</p> : <p className="muted">Checking…</p>}</section>
+
+  const cc = conn.claude_code
+  const now = conn.provider === 'api' ? `your API key ending in …${conn.key_hint}`
+    : conn.provider === 'claude_code' ? 'Claude Code on the computer that runs this server' : null
+  return (
+    <section className="connection">
+      <h2>Claude</h2>
+      <p>{now ? <>The app uses <strong>{now}</strong>.</> : <strong className="error">Not connected yet. Add your API key below to get pages explained.</strong>}</p>
+      {cc.allowed && (
+        <div className="option">
+          <h3>Claude Code on this computer</h3>
+          <p className="muted small">
+            Uses the Claude Code login of the computer this server runs on, so it counts against that Claude plan.
+            Only you, the owner of this server, can use it. The app never sees the login itself.
+          </p>
+          {cc.status?.logged_in
+            ? <p>Signed in as <strong>{cc.status.email}</strong>{cc.status.plan && <> ({cc.status.plan} plan)</>}.</p>
+            : <p>Claude Code is not signed in. Open a terminal on the server and run <code>claude auth login</code>, then press Check again.</p>}
+          <div className="row">
+            {conn.provider !== 'claude_code' && (
+              <button className="primary" disabled={busy} onClick={() => run(api('/connection/provider', { method: 'PUT', json: { provider: 'claude_code' } }))}>
+                Use Claude Code
+              </button>
+            )}
+            <button disabled={busy} onClick={() => run(api('/connection'))}>Check again</button>
+          </div>
+        </div>
+      )}
+      <form className="option" onSubmit={saveKey}>
+        <h3>Your Anthropic API key</h3>
+        <p className="muted small">
+          Make a key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer">console.anthropic.com</a>.
+          Use is billed to your Anthropic account. The key is stored encrypted and is never shown again, here or anywhere else.
+        </p>
+        {conn.has_key && <p>Saved key: <code>sk-ant-…{conn.key_hint}</code></p>}
+        <label htmlFor="api-key">{conn.has_key ? 'Replace it with a new key' : 'API key'}</label>
+        <input id="api-key" type="password" autoComplete="off" spellCheck="false" placeholder="sk-ant-…"
+          value={key} onChange={(e) => setKey(e.target.value)} />
+        <div className="row">
+          <button className="primary" disabled={busy || key.trim().length < 20}>{busy ? 'Checking the key…' : 'Save key'}</button>
+          {conn.has_key && conn.provider !== 'api' && (
+            <button type="button" disabled={busy} onClick={() => run(api('/connection/provider', { method: 'PUT', json: { provider: 'api' } }))}>Use the saved key</button>
+          )}
+          {conn.has_key && (
+            <button type="button" className="link danger" disabled={busy}
+              onClick={() => window.confirm('Remove your saved API key?') && run(api('/connection/key', { method: 'DELETE' }))}>Remove key</button>
+          )}
+        </div>
+      </form>
+      {error && <p className="error" role="alert">{error}</p>}
+      {!cc.allowed && user.role !== 'user' && (
+        <p className="muted small">Claude Code on the server is only for the owner of this server.</p>
+      )}
+    </section>
+  )
+}
+
+function AccountSettings({ user, onUser, onLogout }) {
+  const [name, setName] = useState(user.name)
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [note, setNote] = useState('')
+  const [error, setError] = useState('')
+  const say = (text) => { setNote(text); setError('') }
+  const fail = (err) => { setError(err.message); setNote('') }
+
+  const saveName = (e) => {
+    e.preventDefault()
+    api('/me', { method: 'PUT', json: { name } }).then(() => { say('Name saved.'); onUser() }, fail)
+  }
+  const savePassword = (e) => {
+    e.preventDefault()
+    api('/me/password', { method: 'PUT', json: { current, new: next } }).then(() => {
+      setCurrent(''); setNext('')
+      say('Password saved. You were signed out on your other devices.')
+      onUser()
+    }, fail)
+  }
+  const signOutOthers = () => api('/logout/others', { method: 'POST' })
+    .then((res) => say(`Signed out on ${res.signed_out} other ${res.signed_out === 1 ? 'device' : 'devices'}.`), fail)
+  const removeAccount = () => {
+    if (!window.confirm('Delete your account, all books, chats and your skills? This cannot be undone.')) return
+    api('/me', { method: 'DELETE' }).then(onLogout, fail)
+  }
+
+  return (
+    <section>
+      <h2>Account</h2>
+      <p>{user.email}{user.role !== 'user' && <span className="muted"> · {user.role}</span>}</p>
+      <form className="row" onSubmit={saveName}>
+        <label htmlFor="my-name" className="sr-only">Name</label>
+        <input id="my-name" placeholder="Your name" value={name} maxLength={100} onChange={(e) => setName(e.target.value)} />
+        <button disabled={name === user.name}>Save name</button>
+      </form>
+      <form className="option" onSubmit={savePassword}>
+        <h3>{user.has_password ? 'Change your password' : 'Set a password'}</h3>
+        {!user.has_password && <p className="muted small">You sign in with an email link{user.has_google ? ' or Google' : ''}. A password lets you sign in without email too.</p>}
+        {user.has_password && (
+          <>
+            <label htmlFor="current-password">Current password</label>
+            <input id="current-password" type="password" required autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+          </>
+        )}
+        <label htmlFor="next-password">New password <span className="muted">(at least 8 characters)</span></label>
+        <input id="next-password" type="password" required minLength={8} autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
+        <div className="row"><button className="primary">Save password</button></div>
+      </form>
+      {note && <p role="status">{note}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="account small">
+        <button className="link" onClick={signOutOthers}>Sign out on other devices</button>
+        <a href="/api/export" download>Export my data</a>
+        <button className="link" onClick={onLogout}>Sign out</button>
+        {user.role !== 'owner' && <button className="link danger" onClick={removeAccount}>Delete my account</button>}
+      </div>
+    </section>
+  )
+}
+
+const shortDate = (d) => (d ? new Date(d).toLocaleDateString('en-CA') : 'never')
+
+// Every account on this server. Admins can turn accounts off or remove them; only the owner makes admins.
+function Admin({ user }) {
+  const [users, setUsers] = useState(null)
+  const [error, setError] = useState('')
+  const load = () => api('/admin/users').then(setUsers, (err) => setError(err.message))
+  useEffect(() => { load() }, [])
+  const change = (u, json) => api(`/admin/users/${u.id}`, { method: 'PUT', json }).then(load, (err) => setError(err.message))
+  const remove = (u) => window.confirm(`Delete ${u.email} with all their books and notes? This cannot be undone.`) &&
+    api(`/admin/users/${u.id}`, { method: 'DELETE' }).then(load, (err) => setError(err.message))
+  if (!users) return null
+  return (
+    <section>
+      <h2>Accounts on this server</h2>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="table-scroll">
+        <table className="admin">
+          <thead><tr><th>Account</th><th>Role</th><th>Books</th><th>Tokens</th><th>Last sign-in</th><th>Claude</th><th /></tr></thead>
+          <tbody>
+            {users.map((u) => {
+              const fixed = u.role === 'owner' || u.id === user.id
+              return (
+                <tr key={u.id} className={u.disabled ? 'off' : ''}>
+                  <td>{u.email}{u.name && <div className="muted small">{u.name}</div>}
+                    {!u.email_verified && <div className="muted small">email not confirmed</div>}
+                    {u.disabled && <div className="error small">turned off</div>}</td>
+                  <td>{u.role}</td>
+                  <td>{number(u.books)}</td>
+                  <td>{number(u.tokens)}</td>
+                  <td>{shortDate(u.last_sign_in)}</td>
+                  <td>{u.connection === 'api' ? 'API key' : u.connection === 'claude_code' ? 'Claude Code' : u.role === 'owner' ? 'Claude Code' : '—'}</td>
+                  <td className="actions">
+                    {!fixed && user.role === 'owner' && (
+                      <button className="link" onClick={() => change(u, { role: u.role === 'admin' ? 'user' : 'admin' })}>
+                        {u.role === 'admin' ? 'Remove admin' : 'Make admin'}
+                      </button>
+                    )}
+                    {!fixed && <button className="link" onClick={() => change(u, { disabled: !u.disabled })}>{u.disabled ? 'Turn on' : 'Turn off'}</button>}
+                    {!fixed && <button className="link danger" onClick={() => remove(u)}>Delete</button>}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
   )
 }
 
 // File names make poor titles: "[O'Reilly] AI Engineering_Building..." Shown cleaner, saved as is.
 const cleanTitle = (title) => title.replace(/^\[[^\]]*\]\s*/, '').replaceAll('_', ' ')
 
-function Library({ user, onOpen, onLogout }) {
-  const [books, setBooks] = useState([])
+const number = (n) => Number(n).toLocaleString('en-US')
+const compact = (n) => Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n)
+
+function ago(date) {
+  if (!date) return ''
+  const days = Math.floor((Date.now() - new Date(date)) / 86400000)
+  if (days <= 0) return 'today'
+  if (days === 1) return 'yesterday'
+  return days < 30 ? `${days} days ago` : new Date(date).toLocaleDateString('en-CA')
+}
+
+// How far the reader is: page 1 is 0%, the last page 100%.
+const progressOf = (b) => (b.page_count > 1 ? Math.round(((b.last_page - 1) / (b.page_count - 1)) * 100) : 0)
+const plural = (n, one, many = one + 's') => `${number(n)} ${n === 1 ? one : many}`
+
+const SHELVES = [
+  ['all', 'All books', () => true],
+  ['reading', 'Reading now', (b) => b.last_opened_at && progressOf(b) < 100],
+  ['books', 'Books', (b) => b.kind !== 'paper'],
+  ['papers', 'Research papers', (b) => b.kind === 'paper'],
+]
+
+function bookStatus(b) {
+  if (b.status === 'error') return ['error', 'Could not read']
+  if (b.status !== 'ready') return ['busy', 'Reading the file…']
+  if (b.index_status === 'ready') return ['ok', 'Search ready']
+  if (b.index_status === 'error') return ['error', 'Search failed']
+  return ['busy', 'Preparing search…']
+}
+
+// Page 1 of the PDF. If it cannot be drawn, a plain cover with the title instead.
+function Cover({ book }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) return <span className="cover-plain">{cleanTitle(book.title)}</span>
+  // A page wider than 3:4 would be cut at the sides by the cover shape, so it is shown whole instead.
+  return <img src={`/api/books/${book.id}/cover?v=${book.file_version ?? 0}`} alt="" loading="lazy" onError={() => setFailed(true)}
+    onLoad={(e) => e.currentTarget.classList.toggle('wide', e.currentTarget.naturalWidth / e.currentTarget.naturalHeight > 0.8)} />
+}
+
+// The home page: every book as a cover with its progress, a shelf list and search on the side, and reading stats.
+function Library({ user, onOpen, onLogout, onSettings }) {
+  const [books, setBooks] = useState(null)
+  const [usage, setUsage] = useState(null)
+  const [shelf, setShelf] = useState('all') // a shelf id, or 'stats'
+  const [query, setQuery] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     api('/books').then(setBooks, (err) => setError(err.message))
+    api('/usage').then(setUsage, () => {})
   }, [])
+
+  // While a book is still being prepared, look again now and then, so its badge changes by itself.
+  useEffect(() => {
+    if (!books?.some((b) => b.status === 'parsing' || ['pending', 'indexing'].includes(b.index_status))) return
+    const timer = setTimeout(() => api('/books').then(setBooks, () => {}), 3000)
+    return () => clearTimeout(timer)
+  }, [books])
 
   const upload = (e) => {
     const file = e.target.files[0]
@@ -120,103 +459,226 @@ function Library({ user, onOpen, onLogout }) {
   }
 
   const removeBook = (book) => {
-    if (!window.confirm(`Delete “${book.title}” with its notes and chats? This cannot be undone.`)) return
+    if (!window.confirm(`Delete “${cleanTitle(book.title)}” with its notes and chats? This cannot be undone.`)) return
     api(`/books/${book.id}`, { method: 'DELETE' }).then(
       () => setBooks((all) => all.filter((b) => b.id !== book.id)),
       (err) => setError(err.message),
     )
   }
 
-  const removeAccount = () => {
-    if (!window.confirm('Delete your account, all books, chats and your skills? This cannot be undone.')) return
-    api('/me', { method: 'DELETE' }).then(onLogout, (err) => setError(err.message))
-  }
+  const all = books ?? []
+  const [, shelfTitle, onShelf] = SHELVES.find(([id]) => id === shelf) || ['stats', 'Reading stats', () => true]
+  const words = query.trim().toLowerCase()
+  const shown = all.filter((b) => onShelf(b) && cleanTitle(b.title).toLowerCase().includes(words))
+  const latest = all.find((b) => b.last_opened_at && b.status === 'ready')
 
   return (
-    <div className="center">
-      <h1>My books</h1>
-      {books.length === 0 && !error && (
-        <p className="lede">No books yet. Add a PDF and start on page 1.</p>
-      )}
-      <label className="button primary">
-        {busy ? 'Uploading…' : 'Add a PDF book'}
-        <input type="file" accept="application/pdf" hidden disabled={busy} onChange={upload} />
-      </label>
-      {error && <p className="error">{error}</p>}
-      {books.length > 0 && (
-        <ul className="books">
-          {books.map((b) => (
-            <li key={b.id}>
-              <button className="title" onClick={() => onOpen(b)}>{cleanTitle(b.title)}</button>
-              <span className="place muted small">
-                {b.status === 'ready' ? (
-                  <>
-                    <progress value={b.last_page} max={b.page_count} aria-label="How far you are in this book" />
-                    page {b.last_page} of {b.page_count}
-                  </>
-                ) : b.status === 'error' ? 'Could not read this file' : 'Getting the book ready…'}
-              </span>
-              <button className="quiet small" onClick={() => removeBook(b)} aria-label={`Delete ${cleanTitle(b.title)}`}>Delete</button>
-            </li>
+    <div className="home">
+      <aside className="home-side">
+        <div className="brand">Reading Companion</div>
+        <label className="search">
+          <span aria-hidden="true">⌕</span>
+          <input type="search" placeholder="Search your books" value={query} aria-label="Search your books"
+            onChange={(e) => { setQuery(e.target.value); if (shelf === 'stats') setShelf('all') }} />
+        </label>
+        <nav aria-label="Shelves">
+          {SHELVES.map(([id, label, test]) => (
+            <button key={id} className="shelf" aria-current={shelf === id ? 'page' : undefined} onClick={() => setShelf(id)}>
+              <span>{label}</span><span className="count">{books ? all.filter(test).length : ''}</span>
+            </button>
           ))}
-        </ul>
-      )}
-      <Usage />
-      <div className="account small">
-        <span className="muted">{user.email}</span>
-        <ThemeToggle />
-        <button className="link" onClick={onLogout}>Log out</button>
-        <a href="/api/export" download>Export my data</a>
-        <button className="link danger" onClick={removeAccount}>Delete my account</button>
-      </div>
+          <button className="shelf" aria-current={shelf === 'stats' ? 'page' : undefined} onClick={() => setShelf('stats')}>
+            <span>Reading stats</span>
+          </button>
+        </nav>
+        <div className="side-foot">
+          <button className="shelf" onClick={onSettings}><span>Settings</span></button>
+          <ThemeToggle />
+          <div className="who small">
+            <span title={user.email}>{user.name || user.email}</span>
+            <button className="link" onClick={onLogout}>Sign out</button>
+          </div>
+        </div>
+      </aside>
+
+      <main className="home-main">
+        <header>
+          <h1>{shelfTitle}</h1>
+          <label className="button primary add">
+            {busy ? 'Uploading…' : '+ Add a book'}
+            <input type="file" accept="application/pdf" hidden disabled={busy} onChange={upload} />
+          </label>
+        </header>
+        {!user.connection && (
+          <div className="suggestion connect">
+            <p>To get pages explained, connect Claude first: add your Anthropic API key.</p>
+            <button className="primary" onClick={onSettings}>Connect Claude</button>
+          </div>
+        )}
+        {error && <p className="error" role="alert">{error}</p>}
+
+        {shelf === 'stats' ? <Stats books={all} usage={usage} /> : (
+          <>
+            {shelf === 'all' && !words && latest && (
+              <section className="continue" aria-label="Continue reading">
+                <button className="cover" onClick={() => onOpen(latest)} aria-label={`Continue ${cleanTitle(latest.title)}`}>
+                  <Cover book={latest} />
+                </button>
+                <div>
+                  <p className="eyebrow">Continue reading · opened {ago(latest.last_opened_at)}</p>
+                  <h2>{cleanTitle(latest.title)}</h2>
+                  <div className="progress-row">
+                    <progress value={progressOf(latest)} max="100" aria-label="How far you are in this book" />
+                    <span>{progressOf(latest)}%</span>
+                  </div>
+                  <p className="muted">
+                    Page {latest.last_page} of {latest.page_count}
+                    {latest.summaries > 0 && ` · ${plural(latest.summaries, 'page')} explained`}
+                    {latest.highlights > 0 && ` · ${plural(latest.highlights, 'highlight')}`}
+                    {latest.chats > 0 && ` · ${plural(latest.chats, 'chat')}`}
+                  </p>
+                  <button className="primary" onClick={() => onOpen(latest)}>Continue at page {latest.last_page}</button>
+                </div>
+              </section>
+            )}
+            {books && shown.length === 0 && (
+              <div className="empty">
+                {all.length === 0
+                  ? <><h2>Your shelf is empty</h2><p>Add a PDF book or paper. Every page can then be explained in simple words.</p></>
+                  : <p className="muted">No books here{words && ` match “${query.trim()}”`}.</p>}
+              </div>
+            )}
+            <ul className="shelf-grid">
+              {shown.map((b) => {
+                const [tone, label] = bookStatus(b)
+                const p = progressOf(b)
+                return (
+                  <li key={b.id} className="book">
+                    <button className="cover" onClick={() => onOpen(b)} aria-label={`Open ${cleanTitle(b.title)}`}>
+                      <Cover book={b} />
+                      <span className={`badge ${tone}`}>{label}</span>
+                      {b.last_opened_at && <span className="bar" aria-hidden="true"><span style={{ width: `${p}%` }} /></span>}
+                    </button>
+                    <button className="remove" onClick={() => removeBook(b)} aria-label={`Delete ${cleanTitle(b.title)}`} title="Delete this book">✕</button>
+                    <strong className="book-title" title={cleanTitle(b.title)}>{cleanTitle(b.title)}</strong>
+                    <div className="tags small">
+                      <span className="tag">{b.kind === 'paper' ? 'Paper' : 'Book'}</span>
+                      {b.last_opened_at ? <span className="pct">{p}%</span> : <span className="tag new">New</span>}
+                      <span className="muted">{b.page_count ? `${b.page_count} pages` : ''}</span>
+                    </div>
+                    <p className="muted small">
+                      {[b.summaries > 0 && `${b.summaries} explained`, b.highlights > 0 && `${b.highlights} highlighted`,
+                        b.chats > 0 && plural(b.chats, 'chat')].filter(Boolean).join(' · ') || ' '}
+                    </p>
+                    <p className="muted small">{b.last_opened_at ? `Opened ${ago(b.last_opened_at)}` : `Added ${ago(b.created_at)}`}</p>
+                  </li>
+                )
+              })}
+            </ul>
+          </>
+        )}
+      </main>
     </div>
   )
 }
 
-const number = (n) => Number(n).toLocaleString('en-US')
+const FEATURE_NAMES = {
+  page_card: 'Page summaries', page_card_premade: 'Pages made ahead', page_card_regenerated: 'Regenerated pages',
+  page_card_whole_pdf: 'Whole-PDF runs', page_skills: 'Skill tags', chapter_guide: 'Chapter guides',
+  chapter_guide_regenerated: 'Regenerated guides', chat: 'Chat answers', page_check: 'Check myself',
+  simplify: 'Simplify', explain: 'Explain', define: 'Define',
+}
 
-// How much of the LLM each feature used. Loaded only when opened.
-function Usage() {
-  const [usage, setUsage] = useState(null)
-  const load = (e) => {
-    if (e.target.open) api('/usage').then(setUsage, () => {})
-  }
-  const cardTokens = usage?.by_feature
-    .filter((f) => f.feature.startsWith('page_'))
-    .reduce((sum, f) => sum + f.tokens_in + f.tokens_out, 0)
+// Numbers about the reader's books and their LLM use. No LLM call: everything is counted from saved rows.
+function Stats({ books, usage }) {
+  const sum = (key) => books.reduce((n, b) => n + Number(b[key] || 0), 0)
+  const features = usage?.by_feature ?? []
+  const tokens = features.reduce((n, f) => n + f.tokens_in + f.tokens_out, 0)
+  const calls = features.reduce((n, f) => n + f.calls, 0)
+  // The last 14 days, with empty days as 0. ponytail: server days are UTC dates; off by one near midnight.
+  const byDay = Object.fromEntries((usage?.by_day ?? []).map((d) => [d.day, d.tokens_in + d.tokens_out]))
+  const days = Array.from({ length: 14 }, (_, i) => {
+    const d = new Date(Date.now() - (13 - i) * 86400000)
+    const key = d.toISOString().slice(0, 10)
+    return { key, label: d.toLocaleDateString('en-US', { weekday: 'narrow' }), date: d.toLocaleDateString('en-CA'), tokens: byDay[key] || 0 }
+  })
+  const peak = Math.max(1, ...days.map((d) => d.tokens))
+  // Tokens per feature, grouped under readable names.
+  const groups = Object.values(features.reduce((acc, f) => {
+    const name = FEATURE_NAMES[f.feature] || f.feature.replaceAll('_', ' ')
+    const g = acc[name] ||= { name, tokens: 0, calls: 0, ms: 0 }
+    g.tokens += f.tokens_in + f.tokens_out
+    g.calls += f.calls
+    g.ms += f.avg_ms * f.calls
+    return acc
+  }, {})).sort((a, b) => b.tokens - a.tokens)
+  const opened = books.filter((b) => b.last_opened_at).sort((a, b) => progressOf(b) - progressOf(a))
+
+  const tiles = [
+    ['Books', books.length, `${books.filter((b) => b.kind === 'paper').length} papers`],
+    ['Pages explained', usage?.pages_explained ?? sum('summaries'), `in ${books.filter((b) => b.summaries > 0).length} books`],
+    ['Highlights', sum('highlights'), 'across all books'],
+    ['Chats', sum('chats'), `${sum('guides')} chapter guides`],
+    ['LLM tokens', tokens, `${number(calls)} calls in all`],
+  ]
   return (
-    <details className="usage" onToggle={load}>
-      <summary>LLM usage</summary>
-      {usage && usage.by_feature.length === 0 && <p className="muted">No LLM calls yet.</p>}
-      {usage && usage.by_feature.length > 0 && (
-        <>
-          {usage.pages_explained > 0 && (
-            <p className="muted">
-              {number(usage.pages_explained)} pages explained, about {number(Math.round(cardTokens / usage.pages_explained))} tokens per page.
+    <div className="stats">
+      <div className="tiles">
+        {tiles.map(([label, value, note]) => (
+          <div key={label} className="tile">
+            <span className="muted small">{label}</span>
+            <strong title={number(value)}>{compact(value)}</strong>
+            <span className="muted small">{note}</span>
+          </div>
+        ))}
+      </div>
+
+      <section className="panel">
+        <h2>Activity, last 14 days</h2>
+        <p className="muted small">LLM tokens used per day</p>
+        <div className="chart" role="img" aria-label="LLM tokens per day for the last 14 days">
+          {days.map((d) => (
+            <div key={d.key} className="day" title={`${d.date}: ${number(d.tokens)} tokens`}>
+              <span className="col"><span style={{ height: `${(d.tokens / peak) * 100}%` }} className={d.tokens ? '' : 'none'} /></span>
+              <span className="muted small">{d.label}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <div className="two">
+        <section className="panel">
+          <h2>Where the tokens go</h2>
+          {groups.length === 0 && <p className="muted">No LLM calls yet.</p>}
+          <ul className="bars">
+            {groups.map((g) => (
+              <li key={g.name}>
+                <div className="row"><span>{g.name}</span><span className="muted small">{compact(g.tokens)} · {plural(g.calls, 'call')} · {(g.ms / g.calls / 1000).toFixed(1)} s each</span></div>
+                <span className="track"><span style={{ width: `${(g.tokens / (groups[0]?.tokens || 1)) * 100}%` }} /></span>
+              </li>
+            ))}
+          </ul>
+          {usage?.pages_explained > 0 && (
+            <p className="muted small">
+              About {compact(Math.round(features.filter((f) => f.feature.startsWith('page_')).reduce((n, f) => n + f.tokens_in + f.tokens_out, 0) / usage.pages_explained))} tokens per explained page.
             </p>
           )}
-          <table>
-            <thead><tr><th>Feature</th><th>Model</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Avg time</th></tr></thead>
-            <tbody>
-              {usage.by_feature.map((f) => (
-                <tr key={f.feature + f.model}>
-                  <td>{f.feature.replaceAll('_', ' ')}</td><td>{f.model}</td><td>{number(f.calls)}</td>
-                  <td>{number(f.tokens_in)}</td><td>{number(f.tokens_out)}</td><td>{(f.avg_ms / 1000).toFixed(1)} s</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <table>
-            <thead><tr><th>Day</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th></tr></thead>
-            <tbody>
-              {usage.by_day.map((d) => (
-                <tr key={d.day}><td>{d.day}</td><td>{number(d.calls)}</td><td>{number(d.tokens_in)}</td><td>{number(d.tokens_out)}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-    </details>
+        </section>
+
+        <section className="panel">
+          <h2>How far you are</h2>
+          {opened.length === 0 && <p className="muted">Open a book and your progress shows up here.</p>}
+          <ul className="bars">
+            {opened.map((b) => (
+              <li key={b.id}>
+                <div className="row"><span className="clip" title={cleanTitle(b.title)}>{cleanTitle(b.title)}</span><span className="muted small">{progressOf(b)}%</span></div>
+                <span className="track"><span style={{ width: `${progressOf(b)}%` }} /></span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+    </div>
   )
 }
 
@@ -233,7 +695,7 @@ function SelectionNote({ note, onClose }) {
       <blockquote>{note.text.length > 160 ? note.text.slice(0, 160) + '…' : note.text}</blockquote>
       {note.error
         ? <p className="error">{note.error}</p>
-        : <p className="pre">{note.result ?? 'Working on it…'}</p>}
+        : <p className="pre">{note.result ? <MathText text={note.result} /> : 'Working on it…'}</p>}
     </div>
   )
 }
@@ -243,13 +705,48 @@ function Reader({ book: initial, onClose }) {
   const [page, setPage] = useState(initial.last_page)
   const [numPages, setNumPages] = useState(initial.page_count)
   const paneRef = useRef(null)
-  const [width, setWidth] = useState(0)
+  const [pane, setPane] = useState({ width: 0, height: 0 })
+  const width = pane.width
 
   // Fit the page to the left pane.
   useEffect(() => {
-    const observer = new ResizeObserver(([entry]) => setWidth(Math.floor(entry.contentRect.width)))
+    const observer = new ResizeObserver(([entry]) =>
+      setPane({ width: Math.floor(entry.contentRect.width), height: Math.floor(entry.contentRect.height) }))
     observer.observe(paneRef.current)
     return () => observer.disconnect()
+  }, [])
+
+  // Zoom: 'width' (fit the width), 'page' (the whole page in view) or a percent of the printed size.
+  // Remembered in this browser.
+  const [zoom, setZoom] = useState(() => {
+    try { const z = localStorage.getItem('zoom'); return Number(z) || z || 'width' } catch { return 'width' }
+  })
+  const chooseZoom = (z) => {
+    setZoom(z)
+    try { localStorage.setItem('zoom', z) } catch { /* not remembered */ }
+  }
+  const [pageSize, setPageSize] = useState(null) // the page's printed size in PDF points
+  const realWidth = pageSize ? pageSize.w * 4 / 3 : 816 // 100%: 72 points per inch shown at 96 pixels per inch
+  const pageWidth = Math.max(100, zoom === 'width' || !pageSize ? width - 32
+    : zoom === 'page' ? Math.min(width - 32, (pane.height - 8) * pageSize.w / pageSize.h)
+      : realWidth * zoom / 100)
+  // − and + go in steps of 10% from what is shown now, also from a fit mode.
+  const stepZoom = (by) => chooseZoom(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN,
+    Math.round((pageWidth / realWidth * 100) / 10) * 10 + by)))
+
+  // Ctrl + mouse wheel on the page zooms the page, not the whole app (like Edge).
+  // A native listener: React's wheel listener is passive and cannot stop the browser's own zoom.
+  const stepZoomRef = useRef(stepZoom)
+  stepZoomRef.current = stepZoom
+  useEffect(() => {
+    const el = paneRef.current
+    const onWheel = (e) => {
+      if (!e.ctrlKey) return
+      e.preventDefault()
+      stepZoomRef.current(e.deltaY < 0 ? 10 : -10)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
   }, [])
 
   const [tab, setTab] = useState('page')
@@ -479,6 +976,16 @@ function Reader({ book: initial, onClose }) {
           <span className="muted">of {numPages || '…'}</span>
           <button onClick={() => go(page + 1)} disabled={!numPages || page >= numPages} aria-label="Next page">›</button>
         </nav>
+        <div className="zoom" role="group" aria-label="Zoom" title="Zoom. Ctrl + mouse wheel on the page works too.">
+          <button onClick={() => stepZoom(-10)} aria-label="Zoom out">−</button>
+          <select value={zoom} onChange={(e) => chooseZoom(Number(e.target.value) || e.target.value)} aria-label="Zoom level">
+            <option value="width">Fit width</option>
+            <option value="page">Fit page</option>
+            {!ZOOM_STEPS.includes(zoom) && typeof zoom === 'number' && <option value={zoom}>{zoom}%</option>}
+            {ZOOM_STEPS.map((z) => <option key={z} value={z}>{z}%</option>)}
+          </select>
+          <button onClick={() => stepZoom(10)} aria-label="Zoom in">+</button>
+        </div>
         {chapter && (
           <progress value={page - chapter.start + 1} max={chapter.end - chapter.start + 1} aria-label="Progress in this chapter" />
         )}
@@ -505,10 +1012,12 @@ function Reader({ book: initial, onClose }) {
         <section className={`pdf ${look}`} ref={paneRef}
           onMouseUp={({ clientX, clientY }) => setTimeout(() => onSelect(clientX, clientY))}
           onScroll={() => { setSelection(null); setPicked(null) }}>
-          <Document file={`/api/books/${book.id}/file`} onLoadSuccess={(pdf) => setNumPages(pdf.numPages)}
+          {/* v: a new address when the app changed the file, so the browser never shows an old saved copy. */}
+          <Document file={`/api/books/${book.id}/file?v=${book.file_version ?? 0}`} onLoadSuccess={(pdf) => setNumPages(pdf.numPages)}
             loading={<p className="muted">Opening the book…</p>} error={<p className="error">Could not open this PDF.</p>}>
             {width > 0 && (
-              <Page pageNumber={page} width={Math.min(width - 32, 1000)}>
+              <Page pageNumber={page} width={pageWidth}
+                onLoadSuccess={(p) => setPageSize({ w: p.view[2] - p.view[0], h: p.view[3] - p.view[1] })}>
                 {/* Drawn over the page. Clicks go through to the text under them. */}
                 {highlights.filter((h) => h.page_no === page).flatMap((h) => h.rects.map(([l, t, w, hgt], i) => (
                   <div key={`${h.id}-${i}`} className={`hl ${h.color}`}
@@ -620,12 +1129,37 @@ function PageLink({ page, go }) {
 }
 
 const INKS = ['yellow', 'green', 'pink', 'blue']
+const ZOOM_STEPS = [50, 75, 100, 125, 150, 200, 300]
+const ZOOM_MIN = 30
+const ZOOM_MAX = 400
 
 // LaTeX from the LLM, drawn as a real formula. Bad LaTeX is shown as plain text in red, never as an
 // error. KaTeX's default (trust: false) blocks \href and other commands that could run or link.
 function Formula({ latex }) {
   const html = katex.renderToString(latex.trim().replace(/^\$+|\$+$/g, ''), { displayMode: true, throwOnError: false })
   return <div className="formula" dangerouslySetInnerHTML={{ __html: html }} />
+}
+
+// Math inside normal text: $$...$$ and \[...\] as a block, $...$ and \(...\) inline.
+// A single $ counts only like in Pandoc: no space right after the opening $, none right before the closing
+// one, and no digit right after it. So "costs $20.30 per share, $2,030 in all" stays plain text.
+const MATH = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?=\S)[^$\n]*?\S\$(?!\d)|\$[^\s$]\$(?!\d))/
+
+function mathParts(text) {
+  return String(text ?? '').split(MATH).map((part, i) => {
+    if (i % 2 === 0) return { text: part }
+    const block = part.startsWith('$$') || part.startsWith('\\[')
+    const cut = part.startsWith('$$') || part.startsWith('\\[') || part.startsWith('\\(') ? 2 : 1
+    return { latex: part.slice(cut, -cut), block }
+  })
+}
+
+function MathText({ text }) {
+  return mathParts(text).map((p, i) => (p.latex === undefined ? p.text : (
+    <span key={i} className={p.block ? 'formula' : 'math'} dangerouslySetInnerHTML={{
+      __html: katex.renderToString(p.latex, { displayMode: p.block, throwOnError: false }),
+    }} />
+  )))
 }
 
 const chapterOf = (chapters, page) => chapters.findLast((c) => c.start <= page)
@@ -698,7 +1232,7 @@ function Notebook({ book, page, chapters, highlights, go, active, openChat, remo
                 ...count(g.cards.length, 'page summary', 'page summaries')].join(', ')}
             </span>
           </summary>
-          {g.guide && <p className="summary">{g.guide.summary}</p>}
+          {g.guide && <p className="summary"><MathText text={g.guide.summary} /></p>}
           {g.chats.length > 0 && (
             <>
               <h2>Chats</h2>
@@ -736,14 +1270,14 @@ function Notebook({ book, page, chapters, highlights, go, active, openChat, remo
                   <li key={c.page_no} className="pagesum">
                     <span className="pages"><PageLink page={c.page_no} go={go} /></span>
                     {c.card.section && <span className="muted small"> {c.card.section}</span>}
-                    <ul>{c.bullets.map((b, i) => <li key={i}>{b}</li>)}</ul>
+                    <ul>{c.bullets.map((b, i) => <li key={i}><MathText text={b} /></li>)}</ul>
                     {c.card.formulas?.length > 0 && (
                       <ul className="formulas">
-                        {c.card.formulas.map((f, i) => <li key={i}><Formula latex={f.formula} />{f.meaning}</li>)}
+                        {c.card.formulas.map((f, i) => <li key={i}><Formula latex={f.formula} /><MathText text={f.meaning} /></li>)}
                       </ul>
                     )}
                     {c.card.concerns?.length > 0 && (
-                      <ul className="concerns">{c.card.concerns.map((x, i) => <li key={i}>{x}</li>)}</ul>
+                      <ul className="concerns">{c.card.concerns.map((x, i) => <li key={i}><MathText text={x} /></li>)}</ul>
                     )}
                   </li>
                 ))}
@@ -814,6 +1348,10 @@ function WholePdf({ book, active, onBookChange, onProgress }) {
           ? <button onClick={stop} disabled={job.stop}>{job.stop ? 'Stopping after this page…' : 'Stop'}</button>
           : <button className="primary" onClick={start} disabled={range.start > range.end}>Summarize every page</button>}
         <a href={`/api/books/${book.id}/summary.md`} download>Save all summaries as .md</a>
+        <a href={`/api/books/${book.id}/download`} download
+          title="Your highlights are written into the PDF, so Edge, Acrobat and other tools show them too">
+          Download the PDF with my highlights
+        </a>
       </div>
       {job?.start && (
         <div className="progress" role="status">
@@ -837,7 +1375,8 @@ function WholePdf({ book, active, onBookChange, onProgress }) {
   )
 }
 
-const GUIDE_MAX_PAGES = 60 // same number as MAX_GUIDE_PAGES in app.py
+const GUIDE_PAGE_LIMIT = 150 // the most the server takes; same number as MAX_GUIDE_PAGES in app.py
+const GUIDE_PAGE_CHOICES = [20, 40, 60, 80, 100, 120, 150]
 
 // Every contents entry that holds this page, the widest first, with its first and last page.
 function sectionsAt(toc, page, numPages) {
@@ -860,7 +1399,23 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
   // No table of contents (most research papers): the whole document is one part.
   const sections = toc.length > 0 ? sectionsAt(toc, page, numPages || 0)
     : numPages ? [{ id: -1, level: 1, title: 'Whole document', start: 1, end: numPages }] : []
-  const fits = (s) => s.end - s.start + 1 <= GUIDE_MAX_PAGES
+  // The longest part one guide may read. Longer means more time and LLM usage. Remembered in this browser.
+  const [maxPages, setMaxPages] = useState(() => {
+    try { return Math.min(Number(localStorage.getItem('guideMaxPages')) || 100, GUIDE_PAGE_LIMIT) } catch { return 100 }
+  })
+  const chooseMax = (n) => {
+    setMaxPages(n)
+    try { localStorage.setItem('guideMaxPages', n) } catch { /* not remembered */ }
+  }
+  const limit = (
+    <label className="guide-limit muted small">
+      Longest part for one guide:
+      <select value={maxPages} onChange={(e) => chooseMax(Number(e.target.value))}>
+        {GUIDE_PAGE_CHOICES.map((n) => <option key={n} value={n}>{n} pages</option>)}
+      </select>
+    </label>
+  )
+  const fits = (s) => s.end - s.start + 1 <= maxPages
   const [pickedId, setPickedId] = useState(null)
   const section = sections.find((s) => s.id === pickedId && fits(s)) || sections.find(fits)
   const range = section && `start=${section.start}&end=${section.end}`
@@ -891,17 +1446,23 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
   if (book.status !== 'ready') return <p className="muted">Reading the book for the first time…</p>
   if (toc.length === 0 && !section) {
     return (
-      <p className="muted">
-        This PDF has no table of contents, and it is longer than {GUIDE_MAX_PAGES} pages, so it cannot be cut into chapters.
-      </p>
+      <div className="guide">
+        <p className="muted">
+          This PDF has no table of contents, and it is longer than {maxPages} pages, so it cannot be cut into chapters.
+        </p>
+        {maxPages < GUIDE_PAGE_LIMIT && limit}
+      </div>
     )
   }
   if (!section) {
     return (
-      <p className="muted">
-        This chapter is longer than {GUIDE_MAX_PAGES} pages, too long for one guide.
-        Go to a section inside it and open this tab again.
-      </p>
+      <div className="guide">
+        <p className="muted">
+          This chapter is longer than {maxPages} pages, too long for one guide.
+          {maxPages < GUIDE_PAGE_LIMIT ? ' Allow longer parts below, or go' : ' Go'} to a section inside it and open this tab again.
+        </p>
+        {maxPages < GUIDE_PAGE_LIMIT && limit}
+      </div>
     )
   }
 
@@ -918,8 +1479,9 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
           ))}
         </select>
       )}
+      {limit}
       {state.loading && (asked === range
-        ? <p className="muted" role="status">Reading all {count} pages. This can take a minute or two…</p>
+        ? <p className="muted" role="status">Reading all {count} pages. This can take {count > 40 ? 'several minutes' : 'a minute or two'}…</p>
         : <div className="skeleton" role="status" aria-label="Looking for a saved guide"><span /><span /><span /></div>)}
       {state.error && (
         <p className="error">{state.error} <button onClick={() => setTries((t) => t + 1)}>Try again</button></p>
@@ -934,12 +1496,12 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
       )}
       {guide?.ideas && (
         <>
-          <p className="summary">{guide.summary}</p>
+          <p className="summary"><MathText text={guide.summary} /></p>
           <h2>Key ideas</h2>
           {guide.ideas.map((idea, i) => (
             <div key={i} className="idea">
               <strong>{idea.title}</strong>
-              <p>{idea.explanation}</p>
+              <p><MathText text={idea.explanation} /></p>
               <span className="pages">{idea.pages.map((p) => <PageLink key={p} page={p} go={go} />)}</span>
             </div>
           ))}
@@ -948,7 +1510,7 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
               <h2>Easy to miss</h2>
               <ul className="details">
                 {guide.details.map((d, i) => (
-                  <li key={i}>{d.text} {d.page && <span className="pages"><PageLink page={d.page} go={go} /></span>}</li>
+                  <li key={i}><MathText text={d.text} /> {d.page && <span className="pages"><PageLink page={d.page} go={go} /></span>}</li>
                 ))}
               </ul>
             </>
@@ -958,7 +1520,7 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
             {guide.pages.map((p) => (
               <li key={p.page} className={p.value} aria-current={p.page === page ? 'true' : undefined}>
                 <span className="pages"><PageLink page={p.page} go={go} /></span>
-                <span><strong>{PAGE_VALUES[p.value]}</strong>{p.figure && ' (has a figure)'}. {p.note}</span>
+                <span><strong>{PAGE_VALUES[p.value]}</strong>{p.figure && ' (has a figure)'}. <MathText text={p.note} /></span>
               </li>
             ))}
           </ul>
@@ -1158,7 +1720,7 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
         )}
         {messages.map((m) => (
           <div key={m.id} className={`message ${m.role}`}>
-            <p>{m.text}</p>
+            <p><MathText text={m.text} /></p>
             {m.source_pages.length > 0 && (
               <p className="pages muted small">
                 Found on {m.source_pages.map((p) => <PageLink key={p} page={p} go={go} />)}
@@ -1281,7 +1843,7 @@ function PageCard({ book, page, version, onProfileChange, autoRead }) {
         <button onClick={regenerate} title="Explain this page again and replace the saved explanation">Regenerate</button>
       </div>
       {card.section && <p className="section muted small">{card.section}</p>}
-      <ul className="points">{card.bullets.map((b, i) => <li key={i}>{b}</li>)}</ul>
+      <ul className="points">{card.bullets.map((b, i) => <li key={i}><MathText text={b} /></li>)}</ul>
       <p className="muted small">
         Written for a reader who is {card.level === 'beginner' ? 'new to' : card.level === 'learning' ? 'learning' : 'comfortable with'}{' '}
         {card.skills.length > 0 ? card.skills.map((s) => skillName(s.skill)).join(' and ') : 'this topic'}.
@@ -1291,7 +1853,7 @@ function PageCard({ book, page, version, onProfileChange, autoRead }) {
           <h2>Formulas</h2>
           <dl>
             {card.formulas.map((f, i) => (
-              <div key={i}><dt><Formula latex={f.formula} /></dt><dd>{f.meaning}</dd></div>
+              <div key={i}><dt><Formula latex={f.formula} /></dt><dd><MathText text={f.meaning} /></dd></div>
             ))}
           </dl>
         </>
@@ -1299,7 +1861,7 @@ function PageCard({ book, page, version, onProfileChange, autoRead }) {
       {card.concerns?.length > 0 && (
         <>
           <h2>To question</h2>
-          <ul className="concerns">{card.concerns.map((c, i) => <li key={i}>{c}</li>)}</ul>
+          <ul className="concerns">{card.concerns.map((c, i) => <li key={i}><MathText text={c} /></li>)}</ul>
         </>
       )}
       <PageCheck book={book} page={page} />
@@ -1347,14 +1909,14 @@ function PageCheck({ book, page }) {
         const done = picked[qi] !== undefined
         return (
           <fieldset key={qi} className="question" disabled={done}>
-            <legend>{q.question}</legend>
+            <legend><MathText text={q.question} /></legend>
             {q.options.map((option, oi) => (
               <button key={oi} onClick={() => pick(qi, oi)} aria-pressed={picked[qi] === oi}
                 className={done && oi === q.correct ? 'right' : done && picked[qi] === oi ? 'wrong' : ''}>
-                {done && oi === q.correct && '✓ '}{done && picked[qi] === oi && oi !== q.correct && '✗ '}{option}
+                {done && oi === q.correct && '✓ '}{done && picked[qi] === oi && oi !== q.correct && '✗ '}<MathText text={option} />
               </button>
             ))}
-            {done && <p className="muted small">{q.why}</p>}
+            {done && <p className="muted small"><MathText text={q.why} /></p>}
           </fieldset>
         )
       })}
