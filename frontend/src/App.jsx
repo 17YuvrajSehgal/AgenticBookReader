@@ -531,13 +531,48 @@ function Reader({ book: initial, onClose }) {
   const [page, setPage] = useState(initial.last_page)
   const [numPages, setNumPages] = useState(initial.page_count)
   const paneRef = useRef(null)
-  const [width, setWidth] = useState(0)
+  const [pane, setPane] = useState({ width: 0, height: 0 })
+  const width = pane.width
 
   // Fit the page to the left pane.
   useEffect(() => {
-    const observer = new ResizeObserver(([entry]) => setWidth(Math.floor(entry.contentRect.width)))
+    const observer = new ResizeObserver(([entry]) =>
+      setPane({ width: Math.floor(entry.contentRect.width), height: Math.floor(entry.contentRect.height) }))
     observer.observe(paneRef.current)
     return () => observer.disconnect()
+  }, [])
+
+  // Zoom: 'width' (fit the width), 'page' (the whole page in view) or a percent of the printed size.
+  // Remembered in this browser.
+  const [zoom, setZoom] = useState(() => {
+    try { const z = localStorage.getItem('zoom'); return Number(z) || z || 'width' } catch { return 'width' }
+  })
+  const chooseZoom = (z) => {
+    setZoom(z)
+    try { localStorage.setItem('zoom', z) } catch { /* not remembered */ }
+  }
+  const [pageSize, setPageSize] = useState(null) // the page's printed size in PDF points
+  const realWidth = pageSize ? pageSize.w * 4 / 3 : 816 // 100%: 72 points per inch shown at 96 pixels per inch
+  const pageWidth = Math.max(100, zoom === 'width' || !pageSize ? width - 32
+    : zoom === 'page' ? Math.min(width - 32, (pane.height - 8) * pageSize.w / pageSize.h)
+      : realWidth * zoom / 100)
+  // − and + go in steps of 10% from what is shown now, also from a fit mode.
+  const stepZoom = (by) => chooseZoom(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN,
+    Math.round((pageWidth / realWidth * 100) / 10) * 10 + by)))
+
+  // Ctrl + mouse wheel on the page zooms the page, not the whole app (like Edge).
+  // A native listener: React's wheel listener is passive and cannot stop the browser's own zoom.
+  const stepZoomRef = useRef(stepZoom)
+  stepZoomRef.current = stepZoom
+  useEffect(() => {
+    const el = paneRef.current
+    const onWheel = (e) => {
+      if (!e.ctrlKey) return
+      e.preventDefault()
+      stepZoomRef.current(e.deltaY < 0 ? 10 : -10)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
   }, [])
 
   const [tab, setTab] = useState('page')
@@ -767,6 +802,16 @@ function Reader({ book: initial, onClose }) {
           <span className="muted">of {numPages || '…'}</span>
           <button onClick={() => go(page + 1)} disabled={!numPages || page >= numPages} aria-label="Next page">›</button>
         </nav>
+        <div className="zoom" role="group" aria-label="Zoom" title="Zoom. Ctrl + mouse wheel on the page works too.">
+          <button onClick={() => stepZoom(-10)} aria-label="Zoom out">−</button>
+          <select value={zoom} onChange={(e) => chooseZoom(Number(e.target.value) || e.target.value)} aria-label="Zoom level">
+            <option value="width">Fit width</option>
+            <option value="page">Fit page</option>
+            {!ZOOM_STEPS.includes(zoom) && typeof zoom === 'number' && <option value={zoom}>{zoom}%</option>}
+            {ZOOM_STEPS.map((z) => <option key={z} value={z}>{z}%</option>)}
+          </select>
+          <button onClick={() => stepZoom(10)} aria-label="Zoom in">+</button>
+        </div>
         {chapter && (
           <progress value={page - chapter.start + 1} max={chapter.end - chapter.start + 1} aria-label="Progress in this chapter" />
         )}
@@ -797,7 +842,8 @@ function Reader({ book: initial, onClose }) {
           <Document file={`/api/books/${book.id}/file?v=${book.file_version ?? 0}`} onLoadSuccess={(pdf) => setNumPages(pdf.numPages)}
             loading={<p className="muted">Opening the book…</p>} error={<p className="error">Could not open this PDF.</p>}>
             {width > 0 && (
-              <Page pageNumber={page} width={Math.min(width - 32, 1000)}>
+              <Page pageNumber={page} width={pageWidth}
+                onLoadSuccess={(p) => setPageSize({ w: p.view[2] - p.view[0], h: p.view[3] - p.view[1] })}>
                 {/* Drawn over the page. Clicks go through to the text under them. */}
                 {highlights.filter((h) => h.page_no === page).flatMap((h) => h.rects.map(([l, t, w, hgt], i) => (
                   <div key={`${h.id}-${i}`} className={`hl ${h.color}`}
@@ -909,6 +955,9 @@ function PageLink({ page, go }) {
 }
 
 const INKS = ['yellow', 'green', 'pink', 'blue']
+const ZOOM_STEPS = [50, 75, 100, 125, 150, 200, 300]
+const ZOOM_MIN = 30
+const ZOOM_MAX = 400
 
 // LaTeX from the LLM, drawn as a real formula. Bad LaTeX is shown as plain text in red, never as an
 // error. KaTeX's default (trust: false) blocks \href and other commands that could run or link.

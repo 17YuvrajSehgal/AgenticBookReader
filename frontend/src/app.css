@@ -144,7 +144,17 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
 .reader header nav .muted { margin: 0 0.3rem; }
 
 .reader main { flex: 1; display: flex; min-height: 0; }
-.pdf { flex: 3; overflow: auto; padding: 1.5rem 1rem 3rem; display: flex; justify-content: center; }
+/* position: relative on everything that scrolls. KaTeX and pdf.js put hidden, absolutely positioned elements
+   on the page; without a positioned box around them they are placed against the whole window and made
+   the window itself scroll down into empty space. overflow: hidden on .reader is the last guard. */
+.reader { position: relative; overflow: hidden; }
+/* Centred with margin: auto, not justify-content: a page zoomed wider than the pane then scrolls to both
+   sides instead of losing its left part. */
+.pdf { position: relative; flex: 3; overflow: auto; padding: 1.5rem 1rem 3rem; display: flex; }
+.pdf > .react-pdf__Document { margin: 0 auto; }
+.reader header .zoom { display: flex; align-items: center; gap: 0.2rem; }
+.reader header .zoom button { padding: 0.2rem 0.6rem; font-size: 1.05rem; line-height: 1.2; }
+.reader header .zoom select { padding: 0.3rem 0.4rem; font-size: 0.9rem; }
 /* The page is the lit thing on the desk. */
 .pdf .react-pdf__Page { box-shadow: 0 1px 2px rgb(0 0 0 / 0.2), 0 14px 44px rgb(0 0 0 / 0.3); }
 /* Dim page: only the picture of the page gets darker. Text can still be selected on top of it.
@@ -164,7 +174,7 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
 .pdf .textLayer ::selection, .pdf .textLayer :is(span, br)::selection { background: rgb(37 99 235 / 0.3); }
 
 /* The table of contents, on the left of the page. */
-.contents { flex: 0 0 19rem; overflow: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 0.9rem 0.6rem 2rem 0.5rem; }
+.contents { position: relative; flex: 0 0 19rem; overflow: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 0.9rem 0.6rem 2rem 0.5rem; }
 .contents .row { display: flex; justify-content: space-between; align-items: center; padding: 0 0.2rem 0.6rem 0.9rem; }
 .contents ul { list-style: none; margin: 0; padding: 0; }
 .contents ul ul { padding-left: 1.1rem; }
@@ -186,7 +196,7 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
 .divider:focus-visible { outline: none; }
 
 .reader aside { flex: 2; min-width: 20rem; max-width: 36rem; display: flex; flex-direction: column; background: var(--panel); }
-.reader aside > div:not(.tabs) { flex: 1; min-height: 0; overflow: auto; padding: 1.25rem 1.75rem 3rem; }
+.reader aside > div:not(.tabs) { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 1.25rem 1.75rem 3rem; }
 .reader aside > [hidden] { display: none !important; }
 
 .tabs { display: flex; gap: 1.1rem; white-space: nowrap; overflow-x: auto; flex: none; padding: 0 1.25rem; border-bottom: 1px solid var(--line); }
