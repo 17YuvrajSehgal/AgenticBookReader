@@ -310,6 +310,7 @@ class Answer(BaseModel):
     answer: str = Field(min_length=1)
     source_pages: list[int]
     skill_signal: SkillSignal | None = None
+    key_idea: int | None = None  # which numbered key idea of the chapter guide the question is about
 
 
 ANSWER_SYSTEM = """You answer a reader's question about a book they are reading. Answer the way a great professor answers a student after class.
@@ -317,6 +318,8 @@ ANSWER_SYSTEM = """You answer a reader's question about a book they are reading.
 - {level}
 
 <reader_notes>, when given, is what this reader already saw or wrote in this chapter: the summary of the chapter, the chapter guide they read, the page summaries the tool gave them, the lines they highlighted as important, and their earlier questions with the answers. Use it to connect your answer to what they already know, and use the same words for the same things. It is not a source: every fact must still come from the book parts. Do not repeat an earlier answer. Build on it.
+
+<focus>, when given, is the key idea of the chapter guide the reader is looking at while asking, with the full text of the pages it comes from. Answer about that idea first, using those pages.
 
 If the reader says they still do not understand, do not say the same thing again in other words. First find the step they are probably missing. Then try a new angle: a different comparison, a different example, or smaller steps.
 
@@ -326,13 +329,19 @@ Output:
 - skill_signal: a suggestion about the reader, or null. Use only a skill name from <skills>.
   - "difficulty": the question shows the reader does not understand something that needs this skill.
   - "stated_beginner", "stated_learning", "stated_comfortable": the reader says in clear words how well they know this skill, for example "I am comfortable with calculus now". When this happens, also confirm it in one sentence in the answer.
-  - null in every other case. Most questions give null."""
+  - null in every other case. Most questions give null.
+- key_idea: when <reader_notes> lists numbered key ideas of a chapter guide, the number of the one key idea the question is mainly about. null if the question is about the chapter as a whole or about several ideas equally, or if there are no numbered key ideas."""
 
 
 def answer(question: str, page_no: int, page_text: str, hits: list[dict], history: list[dict],
-           level: str, skills: list[str], image: bytes | None = None, notes: dict | None = None) -> tuple[Answer, dict]:
-    """Builds the fixed-size context (design section 7) and makes one call."""
+           level: str, skills: list[str], image: bytes | None = None, notes: dict | None = None,
+           focus: dict | None = None) -> tuple[Answer, dict]:
+    """Builds the fixed-size context (design section 7) and makes one call.
+    focus: {"title", "explanation", "pages": [(page_no, text)]}, the key idea the reader asks about."""
     parts = [f"<current_page number=\"{page_no}\">\n{page_text[:4000]}\n</current_page>"]
+    if focus:
+        pages = "".join(f"\n<focus_page number=\"{n}\">\n{t[:4000]}\n</focus_page>" for n, t in focus["pages"])
+        parts.append(f"<focus>\nKey idea: {focus['title']}\n{focus['explanation']}{pages}\n</focus>")
     for h in hits:
         parts.append(f"<book_part page=\"{h['page_no']}\" section=\"{h['heading_path']}\">\n{h['text']}\n</book_part>")
     if notes:
@@ -341,8 +350,8 @@ def answer(question: str, page_no: int, page_text: str, hits: list[dict], histor
         if guide.get("summary"):
             lines.append(f"Summary of the chapter: {guide['summary']}")
         # A chat started from the chapter guide: the reader just read this guide and asks about it.
-        lines += [f"Key idea from the chapter guide (pages {i['pages']}): {i['title']}. {i['explanation']}"
-                  for i in guide.get("ideas", [])]
+        lines += [f"Key idea {n} from the chapter guide (pages {i['pages']}): {i['title']}. {i['explanation']}"
+                  for n, i in enumerate(guide.get("ideas", []), 1)]
         lines += [f"Detail from the chapter guide (page {d['page']}): {d['text']}" for d in guide.get("details", [])]
         lines += [f"Summary of page {c['page_no']}: {' '.join(c['bullets'])}" for c in notes["cards"]]
         lines += [f"Highlighted by the reader on page {h['page_no']}: \"{h['text'][:400]}\"" for h in notes["highlights"]]

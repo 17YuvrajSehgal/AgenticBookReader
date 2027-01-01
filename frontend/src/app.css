@@ -262,8 +262,6 @@ progress::-moz-progress-bar { background: var(--accent-ink); }
 .pagemap .unchecked strong { color: var(--error); }
 .pagemap + p { margin-top: 1.2rem; }
 .ask-chapter { margin-top: 1.5rem; padding-top: 0.2rem; border-top: 1px solid var(--line); }
-.ask-chapter textarea { width: 100%; resize: vertical; font-size: 1rem; }
-.ask-chapter .row { display: flex; justify-content: space-between; align-items: center; gap: 0.8rem; margin-top: 0.5rem; }
 .chat-tab .scope { margin: 0; }
 
 /* ---- highlights on the page ---- */
@@ -422,7 +420,7 @@ span.formula { display: block; }   /* a $$...$$ block inside text gets its own l
   background: rgb(0 0 0 / 0.55); color: #fff; font-size: 0.75rem; opacity: 0;
 }
 .book:hover .remove, .book .remove:focus-visible { opacity: 1; }
-.book-title { margin-top: 0.55rem; font: 600 0.95rem/1.3 var(--ui); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.book-title { border: 0; padding: 0; background: none; text-align: left; color: var(--ink); margin-top: 0.55rem; font: 600 0.95rem/1.3 var(--ui); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .tags { display: flex; align-items: center; gap: 0.45rem; }
 .tag { padding: 0.05rem 0.45rem; border-radius: 4px; background: var(--line); color: var(--ink); font-size: 0.75rem; }
 .tag.new { background: var(--accent); color: var(--on-accent); }
@@ -465,3 +463,34 @@ span.formula { display: block; }   /* a $$...$$ block inside text gets its own l
   .shelf-grid { grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 1.6rem 1rem; }
   .book .remove { opacity: 1; }
 }
+
+/* ---- questions inside a chapter guide, folded under their key idea ---- */
+.qa { margin-top: 0.5rem; }
+.qa-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.9rem; }
+.qa-toggle {
+  display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.2rem 0.65rem; border: 0; border-radius: 999px;
+  background: var(--desk); color: var(--ink); font-size: 0.85rem; font-weight: 700;
+}
+.qa-toggle .caret { display: inline-block; color: var(--accent-ink); }
+.qa-toggle[aria-expanded="true"] .caret { transform: rotate(90deg); }
+@media (prefers-reduced-motion: no-preference) { .qa-toggle .caret { transition: transform 0.15s; } }
+.qa-ask { border: 0; padding: 0.2rem 0; color: var(--accent-ink); font-size: 0.85rem; font-weight: 700; }
+.qa-ask:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+.qa-thread {
+  display: flex; flex-direction: column; gap: 0.7rem; margin-top: 0.6rem; padding: 0.9rem 1rem;
+  background: var(--desk); border-radius: 10px;
+}
+.guide .qa-thread p { margin: 0; }
+.guide .qa-thread .q { font: 700 0.95rem/1.45 var(--ui); }
+.guide .qa-thread .a .pre { font: 1rem/1.6 var(--read); }
+.guide .qa-thread .a .pages { margin-top: 0.35rem; }
+.askbox { display: flex; flex-direction: column; }
+.qa > .askbox { margin-top: 0.5rem; }
+.askbox textarea { width: 100%; resize: vertical; font-size: 0.95rem; }
+.askbox .row { display: flex; justify-content: space-between; align-items: center; gap: 0.8rem; margin-top: 0.4rem; }
+.askbox .primary { padding: 0.3rem 1rem; font-size: 0.9rem; }
+.ask-chapter .qa { margin-bottom: 0.6rem; }
+.book-title:hover { text-decoration: underline; text-decoration-color: var(--accent-ink); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+.guide .qa-thread .a .pages { font: 0.85rem/1.4 var(--ui); }
+/* Each new question starts a new block, so a conversation reads as separate questions. */
+.guide .qa-thread .q:not(:first-child) { margin-top: 0.4rem; padding-top: 0.9rem; border-top: 1px solid var(--line); }

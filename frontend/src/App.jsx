@@ -560,7 +560,7 @@ function Library({ user, onOpen, onLogout, onSettings }) {
                       {b.last_opened_at && <span className="bar" aria-hidden="true"><span style={{ width: `${p}%` }} /></span>}
                     </button>
                     <button className="remove" onClick={() => removeBook(b)} aria-label={`Delete ${cleanTitle(b.title)}`} title="Delete this book">✕</button>
-                    <strong className="book-title" title={cleanTitle(b.title)}>{cleanTitle(b.title)}</strong>
+                    <button className="book-title" title={cleanTitle(b.title)} onClick={() => onOpen(b)}>{cleanTitle(b.title)}</button>
                     <div className="tags small">
                       <span className="tag">{b.kind === 'paper' ? 'Paper' : 'Book'}</span>
                       {b.last_opened_at ? <span className="pct">{p}%</span> : <span className="tag new">New</span>}
@@ -855,13 +855,14 @@ function Reader({ book: initial, onClose }) {
 
   // A chat picked in the Notes tab opens in the Chat tab.
   const [chatRequest, setChatRequest] = useState(null)
-  const openChat = (id) => {
-    setChatRequest({ id })
-    setTab('chat')
-  }
-  // A question from the chapter guide starts a new chat about those pages.
-  const askChapter = (scope, question) => {
-    setChatRequest({ scope, question })
+  // A chat picked in Notes. One asked in a chapter guide lives in that guide, under its key idea.
+  const openChat = (chat) => {
+    if (chat.start_page) {
+      go(chat.start_page)
+      setTab('chapter')
+      return
+    }
+    setChatRequest({ id: chat.id })
     setTab('chat')
   }
 
@@ -1045,7 +1046,7 @@ function Reader({ book: initial, onClose }) {
             <PageCard key={page} book={book} page={page} version={`${profileVersion}-${cardsMade}`} onProfileChange={profileChanged} autoRead={autoRead} />
           </div>
           <div hidden={tab !== 'chapter'}>
-            <ChapterGuide book={book} page={page} toc={toc} numPages={numPages} go={go} active={tab === 'chapter'} onAsk={askChapter} />
+            <ChapterGuide book={book} page={page} toc={toc} numPages={numPages} go={go} active={tab === 'chapter'} />
           </div>
           <div hidden={tab !== 'chat'} className="chat-tab">
             <Chat book={book} page={page} go={go} onProfileChange={profileChanged} chapters={chapters} request={chatRequest} />
@@ -1239,7 +1240,8 @@ function Notebook({ book, page, chapters, highlights, go, active, openChat, remo
               <ul>
                 {g.chats.map((c) => (
                   <li key={c.id}>
-                    <button className="link" onClick={() => openChat(c.id)}>{c.title}</button>{' '}
+                    <button className="link" onClick={() => openChat(c)}>{c.title}</button>{' '}
+                    {c.start_page && <span className="muted small">in the chapter guide · </span>}
                     <span className="muted small">page {c.page_no}</span>
                   </li>
                 ))}
@@ -1394,8 +1396,7 @@ const PAGE_VALUES = { read: 'Read it', skim: 'Skim', skip: 'Can skip', unchecked
 
 // A whole chapter in one guide: the key ideas, the details that are easy to miss, and a line for
 // every page, so the reader can see that no page was left out.
-function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
-  const [question, setQuestion] = useState('')
+function ChapterGuide({ book, page, toc, numPages, go, active }) {
   // No table of contents (most research papers): the whole document is one part.
   const sections = toc.length > 0 ? sectionsAt(toc, page, numPages || 0)
     : numPages ? [{ id: -1, level: 1, title: 'Whole document', start: 1, end: numPages }] : []
@@ -1442,6 +1443,18 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
     )
     return () => { live = false }
   }, [book.id, range, asked, tries, active])
+
+  // Questions asked in this guide: each belongs to a key idea (anchor) and is shown folded under it.
+  const [threads, setThreads] = useState([])
+  const [placed, setPlaced] = useState(null) // { anchor, at }: where the last bottom question was put
+  // Also questions asked in another guide whose pages overlap this one (a section inside the chapter, or
+  // the whole chapter): a question about RMSE belongs with RMSE in every guide that covers it.
+  const loadThreads = () => section && api(`/books/${book.id}/chats`).then(
+    (all) => setThreads(all.filter((c) => c.start_page && c.start_page <= section.end && c.end_page >= section.start)),
+    () => {})
+  // The key idea a question goes under: the same title, or else the title that shares the most words.
+  const placeOf = (chat) => guide?.ideas && ideaFor(chat, guide.ideas)
+  useEffect(() => { if (active) loadThreads() }, [book.id, range, active])
 
   if (book.status !== 'ready') return <p className="muted">Reading the book for the first time…</p>
   if (toc.length === 0 && !section) {
@@ -1503,6 +1516,9 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
               <strong>{idea.title}</strong>
               <p><MathText text={idea.explanation} /></p>
               <span className="pages">{idea.pages.map((p) => <PageLink key={p} page={p} go={go} />)}</span>
+              <IdeaQuestions book={book} section={section} anchor={idea.title} page={idea.pages[0] ?? section.start} go={go}
+                threads={threads.filter((c) => placeOf(c) === idea.title)} onAsked={loadThreads}
+                focus={placed && placeOf(placed) === idea.title ? placed.at : null} />
             </div>
           ))}
           {guide.details.length > 0 && (
@@ -1529,23 +1545,147 @@ function ChapterGuide({ book, page, toc, numPages, go, active, onAsk }) {
             Figures were not looked at. Their pages are marked.{' '}
             <button className="link" onClick={regenerate}>Regenerate this guide</button>
           </p>
-          <form className="ask-chapter" onSubmit={(e) => {
-            e.preventDefault()
-            if (!question.trim()) return
-            onAsk({ start: section.start, end: section.end, title: section.title }, question.trim())
-            setQuestion('')
-          }}>
+          <section className="ask-chapter">
             <h2>Ask about this chapter</h2>
-            <textarea rows="2" value={question} aria-label="Your question about this chapter"
-              placeholder="For example: Explain the second key idea again with a simple example."
-              onChange={(e) => setQuestion(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) e.currentTarget.form.requestSubmit() }} />
-            <div className="row">
-              <span className="muted small">Opens in Chat. Follow-up questions stay about pages {section.start} to {section.end}.</span>
-              <button className="primary" disabled={!question.trim()}>Ask</button>
-            </div>
-          </form>
+            {/* Questions that are not about one key idea stay here. */}
+            <IdeaQuestions book={book} section={section} anchor={null} page={section.start} go={go} canStart={false}
+              threads={threads.filter((c) => !placeOf(c))}
+              onAsked={loadThreads} focus={placed && !placeOf(placed) ? placed.at : null} />
+            <AskBox placeholder="For example: How is RMSE different from MAE?"
+              hint="The answer is saved under the key idea it is about."
+              onAsk={(text) => api(`/books/${book.id}/ask`, { method: 'POST', json: { text, page: section.start, start: section.start, end: section.end } })
+                .then((res) => loadThreads().then(() => setPlaced({ anchor: res.anchor, title: text, at: Date.now() })))} />
+            {placed && (
+              <p className="muted small" role="status">
+                {placeOf(placed)
+                  ? <>Answered under “{placeOf(placed)}” above.</> : <>Answered above, under questions about the whole chapter.</>}
+              </p>
+            )}
+          </section>
         </>
+      )}
+    </div>
+  )
+}
+
+// Words that say little about the topic of a question, left out when questions are matched to key ideas.
+const STOP_WORDS = new Set(('what how does why the this that with about explain example examples function understand dont ' +
+  'give please can you and for are was were its from into than then when which who your mean means difference between ' +
+  'more less some again').split(' '))
+const topicWords = (text) => new Set((text || '').toLowerCase().match(/[a-z0-9]+/g)?.filter((w) => w.length >= 3 && !STOP_WORDS.has(w)))
+
+// The key idea a guide question belongs to: the one with its exact title, or else the one whose title shares
+// the most topic words with what the reader asked (chat.title is the first question). The key idea it was
+// first filed under only breaks a tie: "RMSE: the performance measure" must not pull an RMSE question to
+// "Why you need a performance measure". null: it is about the whole chapter.
+function ideaFor(chat, ideas) {
+  if (ideas.some((i) => i.title === chat.anchor)) return chat.anchor
+  const asked = topicWords(chat.title)
+  const filed = topicWords(chat.anchor)
+  let best = null
+  let most = 0
+  for (const idea of ideas) {
+    const words = [...topicWords(idea.title)]
+    const score = 10 * words.filter((w) => asked.has(w)).length + words.filter((w) => filed.has(w)).length
+    if (score > most) { best = idea.title; most = score }
+  }
+  return best
+}
+
+// A small question box. onAsk(text) returns a promise; the box clears when it succeeds.
+function AskBox({ placeholder, hint, onAsk, autoFocus }) {
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const submit = (e) => {
+    e.preventDefault()
+    if (!text.trim() || busy) return
+    setBusy(true)
+    setError('')
+    onAsk(text.trim()).then(() => setText(''), (err) => setError(err.message)).finally(() => setBusy(false))
+  }
+  return (
+    <form className="askbox" onSubmit={submit}>
+      <textarea rows="2" value={text} placeholder={placeholder} aria-label={placeholder} autoFocus={autoFocus}
+        disabled={busy} onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) e.currentTarget.form.requestSubmit() }} />
+      <div className="row">
+        <span className="muted small" role="status">{busy ? 'Thinking… this takes a few seconds.' : hint}</span>
+        <button className="primary" disabled={busy || !text.trim()}>Ask</button>
+      </div>
+      {error && <p className="error small" role="alert">{error}</p>}
+    </form>
+  )
+}
+
+// The questions asked about one key idea of a chapter guide (anchor: the idea's title), folded under it.
+// anchor null: questions about the whole chapter. All of them read as one conversation; a new question
+// continues the latest one, so Claude knows what was asked before.
+function IdeaQuestions({ book, section, anchor, page, threads, go, focus, onAsked, canStart = true }) {
+  const [open, setOpen] = useState(false)
+  const [asking, setAsking] = useState(false)
+  const [messages, setMessages] = useState(null)
+  const ref = useRef(null)
+  const ids = threads.map((t) => t.id).join(',')
+  const count = threads.reduce((n, t) => n + Number(t.questions || 0), 0)
+
+  useEffect(() => {
+    if (!open || !ids) return
+    Promise.all(threads.map((t) => api(`/chats/${t.id}/messages`)))
+      .then((lists) => setMessages(lists.flat().sort((a, b) => a.id - b.id)), () => setMessages([]))
+  }, [open, ids])
+
+  // A question from the bottom of the guide was placed here: open it and bring it into view.
+  useEffect(() => {
+    if (!focus) return
+    setOpen(true)
+    ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [focus])
+
+  const ask = (text) => {
+    const last = threads.at(-1)
+    const json = last ? { text, page, chat_id: last.id } : { text, page, start: section.start, end: section.end, anchor }
+    return api(`/books/${book.id}/ask`, { method: 'POST', json }).then((res) => {
+      setMessages((m) => [...(m || []), ...res.messages])
+      setOpen(true)
+      setAsking(false)
+      onAsked(res)
+    })
+  }
+
+  if (!count && !asking && !canStart) return null
+  return (
+    <div className="qa" ref={ref}>
+      <div className="qa-bar">
+        {count > 0 && (
+          <button className="qa-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+            <span className="caret" aria-hidden="true">▸</span>
+            {count} {count === 1 ? 'question' : 'questions'}{anchor ? ' about this' : ''}
+          </button>
+        )}
+        {canStart && !asking && !(open && count > 0) && (
+          <button className="qa-ask" onClick={() => setAsking(true)}>Ask about this</button>
+        )}
+      </div>
+      {open && count > 0 && (
+        <div className="qa-thread">
+          {!messages && <p className="muted small">Loading…</p>}
+          {messages?.map((m) => (m.role === 'user'
+            ? <p key={m.id} className="q">{m.text}</p>
+            : (
+              <div key={m.id} className="a">
+                <p className="pre"><MathText text={m.text} /></p>
+                {m.source_pages.length > 0 && (
+                  <p className="pages muted small">From {m.source_pages.map((p) => <PageLink key={p} page={p} go={go} />)}</p>
+                )}
+              </div>
+            )))}
+          <AskBox placeholder="Ask a follow-up…" onAsk={ask} />
+        </div>
+      )}
+      {asking && !(open && count > 0) && (
+        <AskBox autoFocus placeholder={anchor ? `Ask about “${anchor}”…` : 'Ask about this chapter…'}
+          hint="Claude gets this idea's pages and the whole guide." onAsk={ask} />
       )}
     </div>
   )
@@ -1626,7 +1766,6 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
   const [messages, setMessages] = useState([])
   const [text, setText] = useState('')
   const [wholeBook, setWholeBook] = useState(false)
-  const [newScope, setNewScope] = useState(null) // { start, end, title } for a new chat from a chapter guide
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const endRef = useRef(null)
@@ -1641,15 +1780,14 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
 
   const open = (id) => {
     setChatId(id)
-    setNewScope(null)
     setMessages([])
     setError('')
     if (id) api(`/chats/${id}/messages`).then(setMessages, (err) => setError(err.message))
   }
 
-  // A saved chapter chat keeps its pages. A new one gets them from the chapter guide.
+  // An older chat from a chapter guide, opened from Notes, keeps its pages.
   const current = chats.find((c) => c.id === chatId)
-  const scope = chatId ? (current?.start_page ? { start: current.start_page, end: current.end_page } : null) : newScope
+  const scope = current?.start_page ? { start: current.start_page, end: current.end_page } : null
 
   // chat: passed in when the chat was just changed and chatId is not updated yet.
   const ask = (question, scope, chat = chatId) => {
@@ -1671,23 +1809,18 @@ function Chat({ book, page, go, onProfileChange, chapters, request }) {
       .finally(() => setBusy(false))
   }
 
-  // A chat picked in the Notes tab, or a question from the chapter guide.
+  // A chat picked in the Notes tab.
   useEffect(() => {
     if (!request) return
-    if (request.scope) {
-      open(null)
-      setNewScope(request.scope)
-      setText(request.question) // shown in the box while the answer is made
-      ask(request.question, request.scope, null)
-      return
-    }
     api(`/books/${book.id}/chats`).then(setChats, () => {})
     open(request.id)
   }, [request])
 
-  // Chats sit under the chapter they started in, in book order.
+  // Chats sit under the chapter they started in, in book order. Questions asked in a chapter guide
+  // live in that guide, folded under their key idea, so they are not listed here.
+  const mine = chats.filter((x) => !x.start_page)
   const byChapter = chapters
-    .map((c) => ({ ...c, chats: chats.filter((x) => x.page_no >= c.start && x.page_no <= c.end) }))
+    .map((c) => ({ ...c, chats: mine.filter((x) => x.page_no >= c.start && x.page_no <= c.end) }))
     .filter((c) => c.chats.length > 0)
 
   const send = (e) => {

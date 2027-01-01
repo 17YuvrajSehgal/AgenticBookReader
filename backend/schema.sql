@@ -233,3 +233,6 @@ UPDATE books b SET last_opened_at = coalesce(greatest(
     (SELECT max(m.created_at) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.book_id = b.id),
     (SELECT max(created_at) FROM highlights WHERE book_id = b.id)), b.created_at)
 WHERE last_opened_at IS NULL AND last_page > 1;
+
+-- A chat from a chapter guide belongs to one key idea (its title) and is shown folded under it. NULL: the whole chapter.
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS anchor TEXT;

@@ -716,7 +716,8 @@ CARDS_SQL = ("SELECT DISTINCT ON (page_no) page_no, card_json->'bullets' AS bull
 
 def chat_list(book_id: int, user_id: int) -> list[dict]:
     """page_no: the page the chat started on. It decides the chapter the chat is shown under."""
-    return q("SELECT c.id, c.title, c.created_at, c.start_page, c.end_page, "
+    return q("SELECT c.id, c.title, c.created_at, c.start_page, c.end_page, c.anchor, "
+             "(SELECT count(*) FROM messages m WHERE m.chat_id = c.id AND m.role = 'user') AS questions, "
              "coalesce(c.start_page, (SELECT m.page_no FROM messages m WHERE m.chat_id = c.id ORDER BY m.id LIMIT 1)) "
              "AS page_no "
              "FROM chats c WHERE c.book_id = %s AND c.user_id = %s ORDER BY c.created_at DESC", (book_id, user_id))
@@ -925,6 +926,29 @@ class Ask(BaseModel):
     # A new chat from a chapter guide: search only these pages. Saved on the chat for later questions.
     start: int | None = None
     end: int | None = None
+    # The title of the guide's key idea the question was asked under. None: the chapter as a whole,
+    # and Claude picks the idea it is about.
+    anchor: str | None = Field(default=None, max_length=300)
+
+
+FOCUS_PAGES = 3  # full pages of the key idea given to Claude with a question about it
+
+
+def guide_focus(book: dict, scope: tuple[int, int], anchor: str | None) -> tuple[list[dict], dict | None, bytes | None]:
+    """The key ideas of the guide for these pages, and for the idea named by anchor: its text and pages
+    (focus for the prompt) and a picture of its first page with a figure."""
+    rows = q("SELECT guide_json FROM chapter_guides WHERE book_id = %s AND start_page = %s AND end_page = %s",
+             (book["id"], *scope))
+    ideas = rows[0]["guide_json"]["ideas"] if rows else []
+    idea = next((i for i in ideas if i["title"] == anchor), None) if anchor else None
+    if not idea:
+        return ideas, None, None
+    nums = [p for p in idea["pages"] if scope[0] <= p <= scope[1]][:FOCUS_PAGES]
+    texts = q("SELECT page_no, text_md FROM pages WHERE book_id = %s AND page_no = ANY(%s) ORDER BY page_no",
+              (book["id"], nums))
+    image = next((img for n in nums if (img := page_image(book["file_path"], n))), None)
+    return ideas, {"title": idea["title"], "explanation": idea["explanation"],
+                   "pages": [(t["page_no"], t["text_md"]) for t in texts]}, image
 
 
 @app.get("/api/books/{book_id}/chats")
@@ -946,20 +970,23 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
         raise HTTPException(409, "Search is still being prepared for this book. Try again in a minute.")
     question = body.text.strip()
     history = []
-    scope = None
+    scope, anchor = None, None
     if body.chat_id is not None:
-        rows = q("SELECT start_page, end_page FROM chats WHERE id = %s AND user_id = %s AND book_id = %s",
+        rows = q("SELECT start_page, end_page, anchor FROM chats WHERE id = %s AND user_id = %s AND book_id = %s",
                  (body.chat_id, user["id"], book_id))
         if not rows:
             raise HTTPException(404, "Chat not found")
         if rows[0]["start_page"]:
             scope = (rows[0]["start_page"], rows[0]["end_page"])
+        anchor = rows[0]["anchor"]
         history = q("SELECT role, text FROM messages WHERE chat_id = %s ORDER BY id DESC LIMIT %s",
                     (body.chat_id, HISTORY_MESSAGES))[::-1]
     elif body.start is not None and body.end is not None:
         if not 1 <= body.start <= body.end <= (book["page_count"] or 0):
             raise HTTPException(422, "These pages are not in the book")
-        scope = (body.start, body.end)
+        scope, anchor = (body.start, body.end), body.anchor
+    # A question about a key idea of the chapter guide: that idea's own pages go to Claude in full.
+    ideas, focus, focus_image = guide_focus(book, scope, anchor) if scope else ([], None, None)
 
     # Free work first: search and rerank run locally.
     text = page_text(book_id, body.page)
@@ -975,7 +1002,7 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
     with llm_session(user):
         try:
             result, usage = llm.answer(question, body.page, text, hits, history, level, skills,
-                                       page_image(book["file_path"], body.page), notes)
+                                       focus_image or page_image(book["file_path"], body.page), notes, focus)
         except llm.LLMError as e:
             raise HTTPException(502, str(e))  # nothing is saved; the reader can ask again
 
@@ -990,18 +1017,21 @@ def ask(book_id: int, body: Ask, user: dict = Depends(current_user)):
             note = f"Saved in My skills: {sig.skill.replace('_', ' ')} is now “{stated}”."
 
     # The LLM only suggests the sources. Keep the pages that were really in its context.
-    given = {h["page_no"] for h in hits} | {body.page}
+    given = {h["page_no"] for h in hits} | {body.page} | {n for n, _ in (focus or {}).get("pages", [])}
     sources = sorted({p for p in result.source_pages if p in given})
+    # A new question from the bottom of the guide goes under the key idea Claude says it is about.
+    if scope and not anchor and body.chat_id is None and result.key_idea and 1 <= result.key_idea <= len(ideas):
+        anchor = ideas[result.key_idea - 1]["title"]
     with pool.connection() as conn, conn.transaction():
         chat_id = body.chat_id or conn.execute(
-            "INSERT INTO chats (user_id, book_id, title, start_page, end_page) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (user["id"], book_id, question[:60], *(scope or (None, None)))).fetchone()["id"]
+            "INSERT INTO chats (user_id, book_id, title, start_page, end_page, anchor) VALUES (%s, %s, %s, %s, %s, %s) "
+            "RETURNING id", (user["id"], book_id, question[:60], *(scope or (None, None)), anchor)).fetchone()["id"]
         insert = (f"INSERT INTO messages (chat_id, role, text, page_no, source_pages) "
                   f"VALUES (%s, %s, %s, %s, %s) RETURNING {MESSAGE_COLS}")
         asked = conn.execute(insert, (chat_id, "user", question, body.page, [])).fetchone()
         answered = conn.execute(insert, (chat_id, "assistant", result.answer, body.page, sources)).fetchone()
     log_usage(user["id"], "chat", usage)
-    return {"chat_id": chat_id, "messages": [asked, answered], "profile_note": note}
+    return {"chat_id": chat_id, "anchor": anchor, "messages": [asked, answered], "profile_note": note}
 
 
 # ---- the built frontend ------------------------------------------------------
